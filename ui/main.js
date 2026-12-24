@@ -83,48 +83,31 @@
     var form = document.getElementById('settingsForm');
     if (!form) return;
     var baseInput = document.getElementById('baseUrl');
-    var scInput = document.getElementById('floatingShortcut');
     var autoSyncSilentInput = document.getElementById('autoSyncSilent');
     var autoSyncInput = document.getElementById('autoSyncPrompt');
     var msgBox = document.getElementById('msgBox');
     var btnExport = document.getElementById('btnExportLogs');
+    var btnDevtools = document.getElementById('btnOpenDevtools');
     var btnBack = document.getElementById('btnBackHome');
 
     try {
       var cfg = await invoke('sw_get_server_config');
       baseInput.value = cfg.baseUrl || 'https://shegong.me';
-      scInput.value = cfg.floatingShortcut || 'Alt+Space';
       if (autoSyncSilentInput) autoSyncSilentInput.checked = cfg.autoSyncSilent !== false;
       autoSyncInput.checked = cfg.autoSyncPrompt !== false;
     } catch (e) {
       showMsg(msgBox, '读取配置失败：' + (e.message || e), 'err');
     }
 
-    // 支持直接按下组合键录入快捷键
-    scInput.addEventListener('keydown', function (e) {
-      if (['Control', 'Alt', 'Shift', 'Meta'].indexOf(e.key) !== -1) return;
-      if (!e.ctrlKey && !e.altKey && !e.metaKey) return;
-      e.preventDefault();
-      var parts = [];
-      if (e.ctrlKey) parts.push('Ctrl');
-      if (e.altKey) parts.push('Alt');
-      if (e.shiftKey) parts.push('Shift');
-      if (e.metaKey) parts.push('Super');
-      var k = e.key === ' ' ? 'Space' : (e.key.length === 1 ? e.key.toUpperCase() : e.key);
-      parts.push(k);
-      scInput.value = parts.join('+');
-    });
-
     form.addEventListener('submit', async function (e) {
       e.preventDefault();
       try {
         var r = await invoke('sw_set_server_config', {
           baseUrl: baseInput.value.trim(),
-          floatingShortcut: scInput.value.trim(),
           autoSyncPrompt: !!autoSyncInput.checked,
           autoSyncSilent: autoSyncSilentInput ? !!autoSyncSilentInput.checked : true,
         });
-        showMsg(msgBox, '已保存设置（服务器：' + r.baseUrl + '，快捷键：' + r.floatingShortcut + '）', 'ok');
+        showMsg(msgBox, '已保存设置（服务器：' + r.baseUrl + '）', 'ok');
       } catch (err) {
         showMsg(msgBox, '保存失败：' + (err.message || err), 'err');
       }
@@ -136,6 +119,14 @@
         showMsg(msgBox, '诊断日志已导出：' + (r.localLogPath || ''), 'ok');
       } catch (err) {
         showMsg(msgBox, '导出失败：' + (err.message || err), 'err');
+      }
+    };
+
+    if (btnDevtools) btnDevtools.onclick = async function () {
+      try {
+        await invoke('sw_open_devtools');
+      } catch (err) {
+        showMsg(msgBox, '打开调试工具失败：' + (err.message || err), 'err');
       }
     };
 

@@ -17,11 +17,17 @@ fn default_true() -> bool {
     true
 }
 
+fn default_shortcut() -> String {
+    DEFAULT_SHORTCUT.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub base_url: String,
+    #[serde(default = "default_shortcut")]
     pub floating_shortcut: String,
+    #[serde(default = "default_true")]
     pub auto_sync_prompt: bool,
     #[serde(default = "default_true")]
     pub auto_sync_silent: bool,
@@ -29,6 +35,8 @@ pub struct AppConfig {
     pub client_id: String,
     #[serde(default = "default_true")]
     pub auto_upload_logs: bool,
+    #[serde(default)]
+    pub tray_close_hint_shown: bool,
 }
 
 impl Default for AppConfig {
@@ -40,6 +48,7 @@ impl Default for AppConfig {
             auto_sync_silent: true,
             client_id: default_client_id(),
             auto_upload_logs: true,
+            tray_close_hint_shown: false,
         }
     }
 }

@@ -10,18 +10,12 @@
   <main class="shell-wrap">
     <form id="settingsForm" class="shell-card settings-card" action="javascript:void(0)">
       <h1>客户端设置</h1>
-      <p class="muted">修改服务器地址后将重新连接；快捷键配置将在 M2 悬浮框中自动生效。</p>
+      <p class="muted">修改服务器地址后将自动重新连接工作台。</p>
 
       <label class="field">
         <span>服务器地址（HTTPS 域名）</span>
         <input id="baseUrl" type="url" placeholder="https://shegong.me" required>
         <small class="help">支持机构私有化 Docker + A 记录域名，默认 https://shegong.me</small>
-      </label>
-
-      <label class="field">
-        <span>悬浮框全局快捷键（默认 Alt+Space）</span>
-        <input id="floatingShortcut" type="text" placeholder="Alt+Space" required>
-        <small class="help">示例：Alt+Space、Ctrl+Shift+K（按组合键也可快速填写）</small>
       </label>
 
       <label class="check-row">
@@ -31,16 +25,23 @@
 
       <label class="check-row">
         <input id="autoSyncPrompt" type="checkbox" checked>
-        <span>自动同步失败时弹出手动同步横幅提醒</span>
+        <span>自动同步失败或远端版本已变化时弹出手动提示横幅</span>
       </label>
 
       <div id="msgBox" class="msg hidden"></div>
 
       <div class="actions">
         <button class="btn primary" type="submit">保存并应用</button>
-        <button id="btnExportLogs" class="btn" type="button">导出诊断日志</button>
         <button id="btnBackHome" class="btn ghost" type="button">返回工作台</button>
       </div>
+
+      <details style="margin-top:16px;padding-top:12px;border-top:1px solid rgba(15,23,42,0.08)">
+        <summary class="muted" style="cursor:pointer;font-size:13px">高级排障（仅技术支持需要时展开）</summary>
+        <div class="actions" style="margin-top:10px">
+          <button id="btnExportLogs" class="btn" type="button">导出诊断日志</button>
+          <button id="btnOpenDevtools" class="btn ghost" type="button">打开调试工具 (DevTools)</button>
+        </div>
+      </details>
     </form>
   </main>
   <script src="main.js"></script>

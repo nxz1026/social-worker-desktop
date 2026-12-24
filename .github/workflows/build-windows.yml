@@ -3,6 +3,9 @@ name: Build Windows NSIS
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
     tags: ["v*"]
   pull_request:
     branches: [main]

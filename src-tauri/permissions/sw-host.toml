@@ -17,6 +17,8 @@ commands.allow = [
   "sw_get_active_edits",
   "sw_upload_local_file",
   "sw_take_pending_files",
+  "sw_peek_pending_files",
+  "sw_clear_pending_files",
   "sw_sync_modified_file",
   "sw_notify",
   "sw_pick_files",

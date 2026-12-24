@@ -1,6 +1,7 @@
 use crate::config::ConfigState;
 use crate::diagnostics::LogBuffer;
 use crate::telemetry::TelemetryState;
+use crate::{encode_path_segment, HttpClientState};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
@@ -10,9 +11,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
+
+const MAX_WATCHERS: usize = 30;
+const NOTIFY_COOLDOWN: Duration = Duration::from_secs(300);
+const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 #[derive(Clone)]
 pub struct WatchEntry {
@@ -23,6 +28,9 @@ pub struct WatchEntry {
     pub activity: String,
     pub rel_path: String,
     pub last_sha256: String,
+    pub base_sha256: String,
+    pub last_notify_at: Option<Instant>,
+    pub registered_at: Instant,
     pub sync_url: Option<String>,
     pub kind: String, // "file" | "satisfaction" | "people"
 }
@@ -58,6 +66,7 @@ struct AutoSyncedPayload {
     activity: String,
     rel_path: String,
     backup_path: Option<String>,
+    backup_reused: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -77,18 +86,55 @@ pub struct OfficeWatchRegistry {
 
 pub fn is_file_locked(path: &Path) -> bool {
     let Some(parent) = path.parent() else { return false };
-    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { return false };
     let Ok(rd) = fs::read_dir(parent) else { return false };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("~$") && fname.contains(name.trim_start_matches("~$")) {
-            return true;
-        }
-        if name.starts_with(".~lock.") && name.contains(fname) {
+        if name.starts_with("~$") || name.starts_with(".~lock.") {
             return true;
         }
     }
     false
+}
+
+pub fn cleanup_stale_workspace(app: &AppHandle) {
+    let ws = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("workspace");
+    let Ok(rd) = fs::read_dir(&ws) else { return };
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let locked = fs::read_dir(&dir)
+            .ok()
+            .map(|sub| {
+                sub.flatten().any(|f| {
+                    let n = f.file_name().to_string_lossy().to_string();
+                    n.starts_with("~$") || n.starts_with(".~lock.")
+                })
+            })
+            .unwrap_or(false);
+        if locked {
+            continue;
+        }
+        let latest_mtime = fs::read_dir(&dir)
+            .ok()
+            .and_then(|sub| {
+                sub.flatten()
+                    .filter_map(|f| f.metadata().ok()?.modified().ok())
+                    .max()
+            })
+            .or_else(|| entry.metadata().ok()?.modified().ok());
+        if let Some(mt) = latest_mtime {
+            if now.duration_since(mt).unwrap_or_default() > CACHE_TTL {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
 }
 
 impl OfficeWatchRegistry {
@@ -109,7 +155,8 @@ impl OfficeWatchRegistry {
 
     pub fn update_hash(&self, watch_id: &str, sha256: String) {
         if let Some(entry) = self.entries.lock().unwrap().get_mut(watch_id) {
-            entry.last_sha256 = sha256;
+            entry.last_sha256 = sha256.clone();
+            entry.base_sha256 = sha256;
         }
     }
 
@@ -143,10 +190,23 @@ impl OfficeWatchRegistry {
             .to_path_buf();
         let target_file = entry.local_path.clone();
 
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(watch_id.clone(), entry.clone());
+        // 先清理旧同 id watcher，并在超限时淘汰最老未锁定项
+        {
+            let mut ws = self.watchers.lock().unwrap();
+            ws.remove(&watch_id);
+            let mut es = self.entries.lock().unwrap();
+            while ws.len() >= MAX_WATCHERS {
+                let oldest = es
+                    .values()
+                    .filter(|e| !is_file_locked(&e.local_path) && e.watch_id != watch_id)
+                    .min_by_key(|e| e.registered_at)
+                    .map(|e| e.watch_id.clone());
+                let Some(evict_id) = oldest else { break };
+                es.remove(&evict_id);
+                ws.remove(&evict_id);
+            }
+            es.insert(watch_id.clone(), entry.clone());
+        }
 
         let entries_ref = Arc::clone(&self.entries);
         let wid = watch_id.clone();
@@ -196,11 +256,28 @@ impl OfficeWatchRegistry {
                 let tel = app_c.state::<Arc<TelemetryState>>().inner().clone();
                 let tok = tel.token();
 
-                // 若开启静默自动回传且持有有效会话 token，直接自动同步回工作台
+                // 若开启静默自动回传且持有有效会话 token，直接自动同步回工作台（带 expected_sha256 防冲突）
                 if (cfg.auto_sync_silent || cur.sync_url.is_some()) && !tok.is_empty() {
-                    let res = upload_entry_bytes(&cfg.base_url, &cur, &bytes, &tok).await;
+                    let http = app_c.state::<HttpClientState>().0.clone();
+                    let res = upload_entry_bytes(&http, &cfg.base_url, &cur, &bytes, &tok).await;
                     match res {
                         Ok(val) => {
+                            let should_notify = {
+                                let mut guard = entries_c.lock().unwrap();
+                                if let Some(slot) = guard.get_mut(&wid_c) {
+                                    slot.base_sha256 = new_sha.clone();
+                                    let fire = slot
+                                        .last_notify_at
+                                        .map(|t| t.elapsed() >= NOTIFY_COOLDOWN)
+                                        .unwrap_or(true);
+                                    if fire {
+                                        slot.last_notify_at = Some(Instant::now());
+                                    }
+                                    fire
+                                } else {
+                                    true
+                                }
+                            };
                             if cur.sync_url.is_some() {
                                 let msg = if cur.kind == "people" {
                                     let linked = val.get("linked").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -211,7 +288,9 @@ impl OfficeWatchRegistry {
                                     format!("满意度评分已自动回传：共 {cnt} 条")
                                 };
                                 tel.enqueue("info", "excel_sync", msg.clone(), json!({ "filename": cur.filename }));
-                                let _ = app_c.notification().builder().title("表格已自动同步").body(&msg).show();
+                                if should_notify {
+                                    let _ = app_c.notification().builder().title("表格已自动同步").body(&msg).show();
+                                }
                                 let _ = app_c.emit_to("main", "sw-host:excel-synced", ExcelSyncedPayload {
                                     filename: cur.filename.clone(),
                                     project: cur.project.clone(),
@@ -221,13 +300,17 @@ impl OfficeWatchRegistry {
                                 });
                             } else {
                                 let backup_path = val.get("backup_path").and_then(|v| v.as_str()).map(|s| s.to_string());
-                                tel.enqueue("info", "office", format!("自动静默同步完成: {}", cur.filename), json!({}));
-                                let _ = app_c
-                                    .notification()
-                                    .builder()
-                                    .title("文档已自动同步回工作台")
-                                    .body(format!("《{}》（旧版已备份）", cur.filename))
-                                    .show();
+                                let backup_reused = val.get("backup_reused").and_then(|v| v.as_bool()).unwrap_or(false);
+                                tel.enqueue("info", "office", format!("自动静默同步完成: {}", cur.filename), json!({ "backup_reused": backup_reused }));
+                                if should_notify {
+                                    let hint = if backup_reused { "沿用本轮编辑前快照" } else { "旧版已备份" };
+                                    let _ = app_c
+                                        .notification()
+                                        .builder()
+                                        .title("文档已自动同步回工作台")
+                                        .body(format!("《{}》（{hint}）", cur.filename))
+                                        .show();
+                                }
                                 let _ = app_c.emit_to("main", "sw-host:file-auto-synced", AutoSyncedPayload {
                                     watch_id: cur.watch_id.clone(),
                                     filename: cur.filename.clone(),
@@ -235,12 +318,19 @@ impl OfficeWatchRegistry {
                                     activity: cur.activity.clone(),
                                     rel_path: cur.rel_path.clone(),
                                     backup_path,
+                                    backup_reused,
                                 });
                             }
                             return;
                         }
                         Err(err) => {
                             tel.enqueue("warn", "office", format!("自动同步失败，降级为手动提示: {err}"), json!({ "filename": cur.filename }));
+                            let _ = app_c
+                                .notification()
+                                .builder()
+                                .title("文档自动同步已暂停")
+                                .body(format!("《{}》：{err}", cur.filename))
+                                .show();
                         }
                     }
                 }
@@ -284,16 +374,12 @@ pub fn spawn_edit_state_loop(app: AppHandle) {
 }
 
 async fn upload_entry_bytes(
+    client: &reqwest::Client,
     base_url: &str,
     entry: &WatchEntry,
     bytes: &[u8],
     token: &str,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("初始化上传器失败: {e}"))?;
-
     let (upload_url, form) = if let Some(ref custom_url) = entry.sync_url {
         let full = if custom_url.starts_with("http://") || custom_url.starts_with("https://") {
             custom_url.clone()
@@ -304,24 +390,26 @@ async fn upload_entry_bytes(
         (full, Form::new().part("file", part))
     } else {
         let (sub, upload_name) = split_sub_and_name(&entry.rel_path, &entry.filename);
-        let proj_enc = url::form_urlencoded::byte_serialize(entry.project.as_bytes()).collect::<String>();
-        let act_enc = url::form_urlencoded::byte_serialize(entry.activity.as_bytes()).collect::<String>();
         let full = format!(
             "{}/sw-api/api/projects/{}/activities/{}/upload",
             base_url.trim_end_matches('/'),
-            proj_enc.replace('+', "%20"),
-            act_enc.replace('+', "%20"),
+            encode_path_segment(&entry.project),
+            encode_path_segment(&entry.activity),
         );
         let part = Part::bytes(bytes.to_vec()).file_name(upload_name);
-        (
-            full,
-            Form::new().text("sub", sub).text("overwrite", "true").part("file", part),
-        )
+        let mut f = Form::new()
+            .text("sub", sub)
+            .text("overwrite", "true");
+        if !entry.base_sha256.is_empty() {
+            f = f.text("expected_sha256", entry.base_sha256.clone());
+        }
+        (full, f.part("file", part))
     };
 
     let resp = client
         .post(&upload_url)
         .header("x-token", token.trim())
+        .timeout(Duration::from_secs(120))
         .multipart(form)
         .send()
         .await

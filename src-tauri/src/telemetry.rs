@@ -1,6 +1,7 @@
 use crate::config::ConfigState;
 use crate::diagnostics::LogBuffer;
 use crate::office::OfficeWatchRegistry;
+use crate::{encode_path_segment, HttpClientState};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -182,11 +183,7 @@ fn os_info_str() -> String {
 pub fn spawn_telemetry_loops(app: AppHandle) {
     let app_for_logs = app.clone();
     tauri::async_runtime::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .ok();
-        let Some(client) = client else { return };
+        let client = app_for_logs.state::<HttpClientState>().0.clone();
 
         loop {
             let tel = app_for_logs.state::<Arc<TelemetryState>>().inner().clone();
@@ -229,11 +226,7 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
 
     let app_for_dbg = app;
     tauri::async_runtime::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .ok();
-        let Some(client) = client else { return };
+        let client = app_for_dbg.state::<HttpClientState>().0.clone();
 
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -246,7 +239,7 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
             let poll_url = format!(
                 "{}/sw-api/api/client/debug/poll?client_id={}&app_version={}&os_info={}",
                 cfg.base_url.trim_end_matches('/'),
-                url::form_urlencoded::byte_serialize(cfg.client_id.as_bytes()).collect::<String>(),
+                encode_path_segment(&cfg.client_id),
                 env!("CARGO_PKG_VERSION"),
                 os_info_str(),
             );

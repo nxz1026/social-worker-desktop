@@ -124,6 +124,12 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     takePendingFiles: function () {{
       return invoke('sw_take_pending_files');
     }},
+    peekPendingFiles: function () {{
+      return invoke('sw_peek_pending_files');
+    }},
+    clearPendingFiles: function () {{
+      return invoke('sw_clear_pending_files');
+    }},
     syncModifiedFile: function (watchId) {{
       return invoke('sw_sync_modified_file', {{
         watchId: String(watchId || ''),
