@@ -7,7 +7,6 @@ use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_BASE_URL: &str = "https://shegong.me";
-pub const DEFAULT_SHORTCUT: &str = "Alt+Space";
 
 fn default_client_id() -> String {
     format!("win-{}", &Uuid::new_v4().simple().to_string()[..8])
@@ -17,16 +16,10 @@ fn default_true() -> bool {
     true
 }
 
-fn default_shortcut() -> String {
-    DEFAULT_SHORTCUT.to_string()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub base_url: String,
-    #[serde(default = "default_shortcut")]
-    pub floating_shortcut: String,
     #[serde(default = "default_true")]
     pub auto_sync_prompt: bool,
     #[serde(default = "default_true")]
@@ -43,7 +36,6 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             base_url: DEFAULT_BASE_URL.to_string(),
-            floating_shortcut: DEFAULT_SHORTCUT.to_string(),
             auto_sync_prompt: true,
             auto_sync_silent: true,
             client_id: default_client_id(),
@@ -75,10 +67,6 @@ impl ConfigState {
                     c.base_url = norm;
                 } else {
                     c.base_url = DEFAULT_BASE_URL.to_string();
-                    need_persist = true;
-                }
-                if validate_shortcut(&c.floating_shortcut).is_err() {
-                    c.floating_shortcut = DEFAULT_SHORTCUT.to_string();
                     need_persist = true;
                 }
                 if c.client_id.trim().is_empty() {
@@ -148,24 +136,6 @@ pub fn origin_of(url_str: &str) -> Option<String> {
     Some(origin)
 }
 
-pub fn validate_shortcut(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("快捷键不能为空".to_string());
-    }
-    let parts: Vec<&str> = trimmed.split('+').map(|p| p.trim()).collect();
-    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
-        return Err("快捷键格式应包含修饰键和主键，例如 Alt+Space".to_string());
-    }
-    let has_mod = parts[..parts.len() - 1]
-        .iter()
-        .all(|p| matches!(p.to_ascii_lowercase().as_str(), "ctrl" | "control" | "alt" | "shift" | "super" | "meta"));
-    if !has_mod {
-        return Err("修饰键仅支持 Ctrl / Alt / Shift / Super".to_string());
-    }
-    Ok(parts.join("+"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,13 +146,5 @@ mod tests {
         assert_eq!(validate_base_url("http://127.0.0.1:8001/").unwrap(), "http://127.0.0.1:8001");
         assert!(validate_base_url("http://shegong.me").is_err());
         assert!(validate_base_url("not-a-url").is_err());
-    }
-
-    #[test]
-    fn test_validate_shortcut() {
-        assert_eq!(validate_shortcut("Alt+Space").unwrap(), "Alt+Space");
-        assert_eq!(validate_shortcut("Ctrl + Shift + K").unwrap(), "Ctrl+Shift+K");
-        assert!(validate_shortcut("Space").is_err());
-        assert!(validate_shortcut("Foo+K").is_err());
     }
 }

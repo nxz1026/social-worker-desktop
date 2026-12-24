@@ -158,7 +158,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
       var o = opts || {{}};
       return invoke('sw_set_server_config', {{
         baseUrl: o.baseUrl !== undefined ? String(o.baseUrl) : null,
-        floatingShortcut: o.floatingShortcut !== undefined ? String(o.floatingShortcut) : null,
         autoSyncPrompt: o.autoSyncPrompt !== undefined ? Boolean(o.autoSyncPrompt) : null,
         autoSyncSilent: o.autoSyncSilent !== undefined ? Boolean(o.autoSyncSilent) : null
       }});

@@ -4,7 +4,7 @@ mod diagnostics;
 mod office;
 mod telemetry;
 
-use config::{origin_of, validate_base_url, validate_shortcut, AppConfig, ConfigState};
+use config::{origin_of, validate_base_url, AppConfig, ConfigState};
 use diagnostics::{export_diagnostics_file, LogBuffer};
 use office::{sha256_hex, split_sub_and_name, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use reqwest::multipart::{Form, Part};
@@ -293,7 +293,6 @@ fn sw_set_server_config(
     cfg_state: State<'_, ConfigState>,
     tel: State<'_, Arc<TelemetryState>>,
     base_url: Option<String>,
-    floating_shortcut: Option<String>,
     auto_sync_prompt: Option<bool>,
     auto_sync_silent: Option<bool>,
 ) -> Result<AppConfig, String> {
@@ -302,9 +301,6 @@ fn sw_set_server_config(
     let old_base = next.base_url.clone();
     if let Some(raw_url) = base_url {
         next.base_url = validate_base_url(&raw_url)?;
-    }
-    if let Some(raw_sc) = floating_shortcut {
-        next.floating_shortcut = validate_shortcut(&raw_sc)?;
     }
     if let Some(flag) = auto_sync_prompt {
         next.auto_sync_prompt = flag;
@@ -316,7 +312,7 @@ fn sw_set_server_config(
     tel.enqueue(
         "info",
         "config",
-        format!("已更新配置: base_url={}, shortcut={}", saved.base_url, saved.floating_shortcut),
+        format!("已更新配置: base_url={}", saved.base_url),
         json!({}),
     );
     if saved.base_url != old_base {
@@ -927,12 +923,6 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         _ => {}
                     }
                 });
-            }
-            "open_dev" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    win.open_devtools();
-                }
             }
             "export_log" => {
                 let cfg = app.state::<ConfigState>().get();
