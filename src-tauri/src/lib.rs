@@ -213,6 +213,39 @@ fn sw_navigate_main(app: AppHandle, cfg_state: State<'_, ConfigState>, hash: Str
     Ok(())
 }
 
+fn open_local_file_with_fallback(app: &AppHandle, local_path: &std::path::Path, logs: &LogBuffer) -> Result<(), String> {
+    let path_str = local_path.to_string_lossy().to_string();
+    match app.opener().open_path(&path_str, None::<&str>) {
+        Ok(()) => return Ok(()),
+        Err(err) => {
+            logs.push(format!("opener 打开失败，尝试系统回退: {err}"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if std::process::Command::new("explorer")
+            .arg(&path_str)
+            .spawn()
+            .is_ok()
+        {
+            logs.push("已通过 Windows explorer 回退打开本地文件".to_string());
+            return Ok(());
+        }
+        if std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+        {
+            logs.push("已通过 Windows start 回退打开本地文件".to_string());
+            return Ok(());
+        }
+    }
+    Err(format!("无法拉起本地 WPS/Word 打开文件：{path_str}"))
+}
+
 #[tauri::command]
 async fn sw_open_file(
     app: AppHandle,
@@ -229,40 +262,100 @@ async fn sw_open_file(
     token: String,
 ) -> Result<OpenFileResult, String> {
     let cfg = cfg_state.get();
-    verify_caller_origin(&webview, &cfg.base_url)?;
+    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
+        let caller = webview.url().map(|u| u.to_string()).unwrap_or_default();
+        logs.push(format!("sw_open_file 来源校验拒绝: caller={caller}, expected={}", cfg.base_url));
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: None,
+            message: Some(err),
+        });
+    }
 
     let full_url = if url.starts_with("http://") || url.starts_with("https://") {
         url
     } else {
         format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
     };
+    logs.push(format!("准备打开本地文档: {filename} ({full_url})"));
 
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
         .build()
-        .map_err(|e| format!("初始化下载器失败: {e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            logs.push(format!("初始化下载器失败: {e}"));
+            return Ok(OpenFileResult {
+                ok: false,
+                watch_id: None,
+                local_path: None,
+                message: Some(format!("初始化下载器失败: {e}")),
+            });
+        }
+    };
 
     let mut req = client.get(&full_url);
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
     }
-    let resp = req.send().await.map_err(|e| format!("下载文件失败: {e}"))?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            logs.push(format!("下载请求失败: {e}"));
+            return Ok(OpenFileResult {
+                ok: false,
+                watch_id: None,
+                local_path: None,
+                message: Some(format!("下载文件失败: {e}")),
+            });
+        }
+    };
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        logs.push(format!("下载返回非 2xx 状态: {code}"));
         return Ok(OpenFileResult {
             ok: false,
             watch_id: None,
             local_path: None,
-            message: Some(format!("下载失败（状态码 {}）", resp.status().as_u16())),
+            message: Some(format!("下载失败（状态码 {code}）")),
         });
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("读取文件内容失败: {e}"))?;
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            logs.push(format!("读取下载内容失败: {e}"));
+            return Ok(OpenFileResult {
+                ok: false,
+                watch_id: None,
+                local_path: None,
+                message: Some(format!("读取文件内容失败: {e}")),
+            });
+        }
+    };
     let local_path = workspace_file_path(&app, &project, &activity, &rel_path, &filename);
-    fs::write(&local_path, &bytes).map_err(|e| format!("保存本地临时文件失败: {e}"))?;
+    if let Err(e) = fs::write(&local_path, &bytes) {
+        logs.push(format!("写入本地缓存失败: {e}"));
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: None,
+            message: Some(format!("保存本地临时文件失败: {e}")),
+        });
+    }
     let sha = sha256_hex(&bytes);
+    logs.push(format!("文件已缓存: {} ({} bytes)", local_path.to_string_lossy(), bytes.len()));
 
-    app.opener()
-        .open_path(local_path.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| format!("无法拉起本地 WPS/Word 打开文件: {e}"))?;
+    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &logs) {
+        logs.push(msg.clone());
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: Some(local_path.to_string_lossy().to_string()),
+            message: Some(msg),
+        });
+    }
 
     let mut watch_id_out = None;
     if watch_for_sync && !project.trim().is_empty() && !activity.trim().is_empty() && !rel_path.trim().is_empty() {

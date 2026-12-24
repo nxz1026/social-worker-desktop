@@ -16,13 +16,22 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
   if (!isLocalShell && curOrigin !== ALLOWED_ORIGIN) return;
 
   function invoke(cmd, args) {{
+    var p = null;
     if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {{
-      return window.__TAURI__.core.invoke(cmd, args || {{}});
+      p = window.__TAURI__.core.invoke(cmd, args || {{}});
+    }} else if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
+      p = window.__TAURI_INTERNALS__.invoke(cmd, args || {{}});
+    }} else {{
+      return Promise.reject(new Error('桌面宿主接口未就绪'));
     }}
-    if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
-      return window.__TAURI_INTERNALS__.invoke(cmd, args || {{}});
-    }}
-    return Promise.reject(new Error('桌面宿主接口未就绪'));
+    return Promise.resolve(p).catch(function (e) {{
+      if (e instanceof Error) throw e;
+      var msg = typeof e === 'string' ? e : '';
+      if (!msg) {{
+        try {{ msg = JSON.stringify(e); }} catch (_err) {{ msg = String(e || '未知错误'); }}
+      }}
+      throw new Error(msg || '未知错误');
+    }});
   }}
 
   function readToken() {{
