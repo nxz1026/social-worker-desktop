@@ -6,20 +6,41 @@ mod telemetry;
 
 use config::{origin_of, validate_base_url, validate_shortcut, AppConfig, ConfigState};
 use diagnostics::{export_diagnostics_file, LogBuffer};
-use office::{sha256_hex, split_sub_and_name, workspace_file_path, OfficeWatchRegistry, WatchEntry};
+use office::{sha256_hex, split_sub_and_name, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, Webview, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, Webview, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use telemetry::TelemetryState;
+
+struct PendingFilesState(Mutex<Vec<String>>);
+
+fn extract_send_files(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--send-file" {
+            if let Some(p) = iter.next() {
+                if !p.trim().is_empty() {
+                    out.push(p.trim().to_string());
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix("--send-file=") {
+            if !rest.trim().is_empty() {
+                out.push(rest.trim().to_string());
+            }
+        }
+    }
+    out
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,6 +255,7 @@ fn sw_set_server_config(
     base_url: Option<String>,
     floating_shortcut: Option<String>,
     auto_sync_prompt: Option<bool>,
+    auto_sync_silent: Option<bool>,
 ) -> Result<AppConfig, String> {
     let mut next = cfg_state.get();
     let old_base = next.base_url.clone();
@@ -245,6 +267,9 @@ fn sw_set_server_config(
     }
     if let Some(flag) = auto_sync_prompt {
         next.auto_sync_prompt = flag;
+    }
+    if let Some(flag) = auto_sync_silent {
+        next.auto_sync_silent = flag;
     }
     let saved = cfg_state.save(next)?;
     tel.enqueue(
@@ -427,6 +452,8 @@ async fn sw_open_file(
             activity,
             rel_path,
             last_sha256: sha,
+            sync_url: None,
+            kind: "file".to_string(),
         };
         if let Err(e) = registry.register(app.clone(), entry, Arc::clone(&logs)) {
             tel.enqueue("warn", "office", format!("注册文件修改监听失败: {e}"), json!({}));
@@ -439,6 +466,191 @@ async fn sw_open_file(
         ok: true,
         watch_id: watch_id_out,
         local_path: Some(local_path.to_string_lossy().to_string()),
+        message: None,
+    })
+}
+
+#[tauri::command]
+async fn sw_open_excel_sync(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    registry: State<'_, OfficeWatchRegistry>,
+    logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
+    download_url: String,
+    import_url: String,
+    filename: String,
+    project: String,
+    activity: String,
+    kind: String,
+    token: String,
+) -> Result<OpenFileResult, String> {
+    let cfg = cfg_state.get();
+    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
+    if !token.trim().is_empty() {
+        tel.set_token(token.clone());
+    }
+    let full_dl = if download_url.starts_with("http://") || download_url.starts_with("https://") {
+        download_url
+    } else {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), download_url.trim_start_matches('/'))
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("初始化下载器失败: {e}"))?;
+    let mut req = client.get(&full_dl);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("下载表格失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("下载表格失败（HTTP {}）", resp.status().as_u16())) });
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取表格失败: {e}"))?;
+    let local_path = workspace_file_path(&app, &project, &activity, &format!("excel-{kind}"), &filename);
+    fs::write(&local_path, &bytes).map_err(|e| format!("写入本地表格失败: {e}"))?;
+    let sha = sha256_hex(&bytes);
+    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(msg) });
+    }
+    let wid = sha256_hex(format!("excel|{project}|{activity}|{kind}").as_bytes())[..16].to_string();
+    let entry = WatchEntry {
+        watch_id: wid.clone(),
+        local_path: local_path.clone(),
+        filename,
+        project,
+        activity,
+        rel_path: format!("excel-{kind}"),
+        last_sha256: sha,
+        sync_url: Some(import_url),
+        kind,
+    };
+    let _ = registry.register(app.clone(), entry, Arc::clone(&logs));
+    Ok(OpenFileResult {
+        ok: true,
+        watch_id: Some(wid),
+        local_path: Some(local_path.to_string_lossy().to_string()),
+        message: None,
+    })
+}
+
+#[tauri::command]
+async fn sw_open_print_pdf(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    tel: State<'_, Arc<TelemetryState>>,
+    url: String,
+    filename: String,
+    token: String,
+) -> Result<OpenFileResult, String> {
+    let cfg = cfg_state.get();
+    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
+    let full_url = if url.starts_with("http://") || url.starts_with("https://") {
+        url
+    } else {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("初始化下载器失败: {e}"))?;
+    let mut req = client.get(&full_url);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("转换/下载 PDF 失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("转换 PDF 失败（HTTP {}）", resp.status().as_u16())) });
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取 PDF 失败: {e}"))?;
+    let local_path = workspace_file_path(&app, "print", "pdf", "cache", &filename);
+    fs::write(&local_path, &bytes).map_err(|e| format!("保存 PDF 失败: {e}"))?;
+    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(msg) });
+    }
+    Ok(OpenFileResult {
+        ok: true,
+        watch_id: None,
+        local_path: Some(local_path.to_string_lossy().to_string()),
+        message: None,
+    })
+}
+
+#[tauri::command]
+fn sw_get_active_edits(registry: State<'_, OfficeWatchRegistry>) -> Vec<ActiveEdit> {
+    registry.active_edits()
+}
+
+#[tauri::command]
+fn sw_take_pending_files(pending: State<'_, PendingFilesState>) -> Value {
+    let mut guard = pending.0.lock().unwrap();
+    let paths: Vec<String> = guard.drain(..).collect();
+    json!({ "ok": true, "paths": paths })
+}
+
+#[tauri::command]
+async fn sw_upload_local_file(
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    project: String,
+    activity: String,
+    local_path: String,
+    sub: Option<String>,
+    token: String,
+) -> Result<SyncResult, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    let path = std::path::Path::new(&local_path);
+    if !path.is_file() {
+        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some("本地文件不存在".to_string()) });
+    }
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let target_sub = sub.unwrap_or_else(|| {
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic") {
+            "11-活动照片资料".to_string()
+        } else {
+            String::new()
+        }
+    });
+    let bytes = fs::read(path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+    let proj_enc = url::form_urlencoded::byte_serialize(project.as_bytes()).collect::<String>();
+    let act_enc = url::form_urlencoded::byte_serialize(activity.as_bytes()).collect::<String>();
+    let upload_url = format!(
+        "{}/sw-api/api/projects/{}/activities/{}/upload",
+        cfg.base_url.trim_end_matches('/'),
+        proj_enc.replace('+', "%20"),
+        act_enc.replace('+', "%20"),
+    );
+    let form = Form::new()
+        .text("sub", target_sub)
+        .part("file", Part::bytes(bytes).file_name(fname));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("初始化上传器失败: {e}"))?;
+    let mut req = client.post(&upload_url).multipart(form);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("上传失败: {e}"))?;
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = val.get("detail").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(msg) });
+    }
+    Ok(SyncResult {
+        ok: true,
+        path: val.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        backup_path: None,
         message: None,
     })
 }
@@ -572,12 +784,13 @@ fn sw_export_diagnostics(
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_dash = MenuItem::with_id(app, "open_dash", "打开今日工作台", true, None::<&str>)?;
     let open_cp = MenuItem::with_id(app, "open_cp", "打开 AI 助手", true, None::<&str>)?;
-    let open_cfg = MenuItem::with_id(app, "open_cfg", "服务器与快捷键设置", true, None::<&str>)?;
+    let open_latest = MenuItem::with_id(app, "open_latest", "打开最新提醒", true, None::<&str>)?;
+    let open_cfg = MenuItem::with_id(app, "open_cfg", "服务器与同步设置", true, None::<&str>)?;
     let check_upd = MenuItem::with_id(app, "check_upd", "检查更新", true, None::<&str>)?;
     let open_dev = MenuItem::with_id(app, "open_dev", "打开调试工具 (DevTools)", true, None::<&str>)?;
     let export_log = MenuItem::with_id(app, "export_log", "导出诊断日志", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &open_cfg, &check_upd, &open_dev, &export_log, &quit])?;
+    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &open_latest, &open_cfg, &check_upd, &open_dev, &export_log, &quit])?;
 
     let mut builder = TrayIconBuilder::new().menu(&menu).tooltip("社工工作台");
     if let Some(icon) = app.default_window_icon() {
@@ -587,6 +800,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, ev| match ev.id.as_ref() {
             "open_dash" => show_main_and_hash(app, Some("#/dashboard")),
             "open_cp" => show_main_and_hash(app, Some("#/copilot")),
+            "open_latest" => {
+                let route = app.state::<Arc<TelemetryState>>().last_event_route();
+                show_main_and_hash(app, route.as_deref().or(Some("#/dashboard")));
+            }
             "open_cfg" => {
                 let _ = open_settings_window(app);
             }
@@ -651,11 +868,20 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let files = extract_send_files(&args);
+            show_main_and_hash(app, None);
+            if !files.is_empty() {
+                let _ = app.emit_to("main", "sw-host:external-files", json!({ "paths": files }));
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let init_args: Vec<String> = std::env::args().collect();
+            let init_files = extract_send_files(&init_args);
             let cfg_state = ConfigState::load(app.handle());
             let init_cfg = cfg_state.get();
             let logs = Arc::new(LogBuffer::new());
@@ -670,6 +896,7 @@ pub fn run() {
             app.manage(OfficeWatchRegistry::new());
             app.manage(logs);
             app.manage(tel);
+            app.manage(PendingFilesState(Mutex::new(init_files)));
 
             let script = bridge::build_init_script(&init_cfg.base_url, env!("CARGO_PKG_VERSION"));
             let _main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -683,6 +910,7 @@ pub fn run() {
 
             let _ = setup_tray(app.handle());
             telemetry::spawn_telemetry_loops(app.handle().clone());
+            office::spawn_edit_state_loop(app.handle().clone());
 
             // 启动 8 秒后静默检查一次更新
             let app_upd = app.handle().clone();
@@ -711,6 +939,11 @@ pub fn run() {
             sw_open_settings,
             sw_navigate_main,
             sw_open_file,
+            sw_open_excel_sync,
+            sw_open_print_pdf,
+            sw_get_active_edits,
+            sw_upload_local_file,
+            sw_take_pending_files,
             sw_sync_modified_file,
             sw_notify,
             sw_pick_files,

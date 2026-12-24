@@ -88,6 +88,42 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         token: readToken()
       }});
     }},
+    openExcelSync: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_open_excel_sync', {{
+        downloadUrl: String(o.downloadUrl || ''),
+        importUrl: String(o.importUrl || ''),
+        filename: String(o.filename || 'sheet.xlsx'),
+        project: String(o.project || ''),
+        activity: String(o.activity || ''),
+        kind: String(o.kind || 'satisfaction'),
+        token: readToken()
+      }});
+    }},
+    openPrintPdf: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_open_print_pdf', {{
+        url: String(o.url || ''),
+        filename: String(o.filename || 'print.pdf'),
+        token: readToken()
+      }});
+    }},
+    getActiveEdits: function () {{
+      return invoke('sw_get_active_edits');
+    }},
+    uploadLocalFile: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_upload_local_file', {{
+        project: String(o.project || ''),
+        activity: String(o.activity || ''),
+        localPath: String(o.localPath || ''),
+        sub: o.sub !== undefined ? String(o.sub) : null,
+        token: readToken()
+      }});
+    }},
+    takePendingFiles: function () {{
+      return invoke('sw_take_pending_files');
+    }},
     syncModifiedFile: function (watchId) {{
       return invoke('sw_sync_modified_file', {{
         watchId: String(watchId || ''),
@@ -117,7 +153,8 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
       return invoke('sw_set_server_config', {{
         baseUrl: o.baseUrl !== undefined ? String(o.baseUrl) : null,
         floatingShortcut: o.floatingShortcut !== undefined ? String(o.floatingShortcut) : null,
-        autoSyncPrompt: o.autoSyncPrompt !== undefined ? Boolean(o.autoSyncPrompt) : null
+        autoSyncPrompt: o.autoSyncPrompt !== undefined ? Boolean(o.autoSyncPrompt) : null,
+        autoSyncSilent: o.autoSyncSilent !== undefined ? Boolean(o.autoSyncSilent) : null
       }});
     }},
     uploadDiagnostics: function () {{
@@ -133,8 +170,18 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
 
   function bindEvents() {{
     if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {{
-      window.__TAURI__.event.listen('sw-host:file-modified', function (ev) {{
-        window.dispatchEvent(new CustomEvent('sw-host:file-modified', {{ detail: ev.payload || {{}} }}));
+      var evNames = [
+        'sw-host:file-modified',
+        'sw-host:file-auto-synced',
+        'sw-host:excel-synced',
+        'sw-host:edit-state',
+        'sw-host:external-files',
+        'sw-host:desktop-event'
+      ];
+      evNames.forEach(function (name) {{
+        window.__TAURI__.event.listen(name, function (ev) {{
+          window.dispatchEvent(new CustomEvent(name, {{ detail: ev.payload || {{}} }}));
+        }});
       }});
       return true;
     }}

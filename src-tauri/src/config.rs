@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub base_url: String,
     pub floating_shortcut: String,
     pub auto_sync_prompt: bool,
+    #[serde(default = "default_true")]
+    pub auto_sync_silent: bool,
     #[serde(default = "default_client_id")]
     pub client_id: String,
     #[serde(default = "default_true")]
@@ -35,6 +37,7 @@ impl Default for AppConfig {
             base_url: DEFAULT_BASE_URL.to_string(),
             floating_shortcut: DEFAULT_SHORTCUT.to_string(),
             auto_sync_prompt: true,
+            auto_sync_silent: true,
             client_id: default_client_id(),
             auto_upload_logs: true,
         }

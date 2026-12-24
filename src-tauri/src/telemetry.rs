@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,11 +33,32 @@ struct PollResp {
     commands: Vec<DebugCommand>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopEventItem {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    route: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsPollResp {
+    #[serde(default)]
+    events: Vec<DesktopEventItem>,
+}
+
 pub struct TelemetryState {
     auth_token: Mutex<String>,
     pending: Mutex<Vec<RemoteLogEntry>>,
     flush_notify: Arc<Notify>,
     local_logs: Arc<LogBuffer>,
+    last_event_route: Mutex<Option<String>>,
 }
 
 impl TelemetryState {
@@ -46,7 +68,18 @@ impl TelemetryState {
             pending: Mutex::new(Vec::new()),
             flush_notify: Arc::new(Notify::new()),
             local_logs,
+            last_event_route: Mutex::new(None),
         }
+    }
+
+    pub fn set_last_event_route(&self, route: String) {
+        if !route.trim().is_empty() {
+            *self.last_event_route.lock().unwrap() = Some(route.trim().to_string());
+        }
+    }
+
+    pub fn last_event_route(&self) -> Option<String> {
+        self.last_event_route.lock().unwrap().clone()
     }
 
     /// 仅保存在内存中供后台上报/调试轮询使用，严禁写入磁盘或日志。
@@ -238,6 +271,30 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
                     .json(&json!({ "status": status, "result": result }))
                     .send()
                     .await;
+            }
+
+            // 同步轮询业务实时事件（飞书 /现场 回流、督导驳回/通过、待审提交）
+            let ev_url = format!(
+                "{}/sw-api/api/client/events/poll?limit=10",
+                cfg.base_url.trim_end_matches('/'),
+            );
+            if let Ok(ev_resp) = client.get(&ev_url).header("x-token", &tok).send().await {
+                if ev_resp.status().is_success() {
+                    if let Ok(parsed) = ev_resp.json::<EventsPollResp>().await {
+                        for ev in parsed.events {
+                            if !ev.route.is_empty() {
+                                tel.set_last_event_route(ev.route.clone());
+                            }
+                            let _ = app_for_dbg
+                                .notification()
+                                .builder()
+                                .title(&ev.title)
+                                .body(&ev.body)
+                                .show();
+                            let _ = app_for_dbg.emit_to("main", "sw-host:desktop-event", &ev);
+                        }
+                    }
+                }
             }
         }
     });

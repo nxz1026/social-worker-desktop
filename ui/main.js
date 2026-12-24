@@ -84,6 +84,7 @@
     if (!form) return;
     var baseInput = document.getElementById('baseUrl');
     var scInput = document.getElementById('floatingShortcut');
+    var autoSyncSilentInput = document.getElementById('autoSyncSilent');
     var autoSyncInput = document.getElementById('autoSyncPrompt');
     var msgBox = document.getElementById('msgBox');
     var btnExport = document.getElementById('btnExportLogs');
@@ -93,6 +94,7 @@
       var cfg = await invoke('sw_get_server_config');
       baseInput.value = cfg.baseUrl || 'https://shegong.me';
       scInput.value = cfg.floatingShortcut || 'Alt+Space';
+      if (autoSyncSilentInput) autoSyncSilentInput.checked = cfg.autoSyncSilent !== false;
       autoSyncInput.checked = cfg.autoSyncPrompt !== false;
     } catch (e) {
       showMsg(msgBox, '读取配置失败：' + (e.message || e), 'err');
@@ -120,6 +122,7 @@
           baseUrl: baseInput.value.trim(),
           floatingShortcut: scInput.value.trim(),
           autoSyncPrompt: !!autoSyncInput.checked,
+          autoSyncSilent: autoSyncSilentInput ? !!autoSyncSilentInput.checked : true,
         });
         showMsg(msgBox, '已保存设置（服务器：' + r.baseUrl + '，快捷键：' + r.floatingShortcut + '）', 'ok');
       } catch (err) {
