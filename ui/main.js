@@ -5,6 +5,9 @@
     if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
       return window.__TAURI__.core.invoke(cmd, args || {});
     }
+    if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+      return window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+    }
     return Promise.reject(new Error('桌面宿主接口未就绪'));
   }
 
@@ -40,21 +43,18 @@
       hintEl.textContent = '服务端地址：' + base;
 
       try {
-        var controller = new AbortController();
-        var timer = setTimeout(function () { controller.abort(); }, 6000);
-        var res = await fetch(base + '/sw-api/api/public/api-doc.md', {
-          method: 'GET',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        var probe = await invoke('sw_probe_server');
+        if (!probe || !probe.ok) {
+          throw new Error((probe && probe.message) || '暂时连不上服务器，请检查网络或确认服务器地址是否正确。');
+        }
+        var targetBase = String(probe.baseUrl || base).replace(/\/+$/, '');
+        hintEl.textContent = '服务端地址：' + targetBase;
         statusEl.textContent = '连接成功，正在打开工作台…';
-        location.replace(base + '/app/#/dashboard');
-      } catch (_err) {
+        location.replace(targetBase + '/app/#/dashboard');
+      } catch (err) {
         loadingBar.classList.add('hidden');
         errorActions.classList.remove('hidden');
-        statusEl.textContent = '暂时连不上服务器，请检查网络或确认服务器地址是否正确。';
+        statusEl.textContent = (err && err.message) || '暂时连不上服务器，请检查网络或确认服务器地址是否正确。';
       }
     }
 

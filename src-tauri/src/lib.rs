@@ -64,6 +64,14 @@ struct OkResult {
     ok: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeResult {
+    ok: bool,
+    base_url: String,
+    message: Option<String>,
+}
+
 fn verify_caller_origin(webview: &Webview, base_url: &str) -> Result<(), String> {
     let url = webview.url().map_err(|e| format!("无法获取来源地址: {e}"))?;
     let cur = origin_of(url.as_str()).unwrap_or_default();
@@ -109,6 +117,46 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn sw_get_server_config(cfg: State<'_, ConfigState>) -> AppConfig {
     cfg.get()
+}
+
+#[tauri::command]
+async fn sw_probe_server(
+    cfg_state: State<'_, ConfigState>,
+    logs: State<'_, Arc<LogBuffer>>,
+) -> Result<ProbeResult, String> {
+    let base_url = cfg_state.get().base_url;
+    let probe_url = format!("{}/app/", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .map_err(|e| format!("网络组件初始化失败: {e}"))?;
+    match client.get(&probe_url).send().await {
+        Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => {
+            logs.push(format!("启动探测成功: {probe_url}"));
+            Ok(ProbeResult {
+                ok: true,
+                base_url,
+                message: None,
+            })
+        }
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            logs.push(format!("启动探测返回异常状态: {code} ({probe_url})"));
+            Ok(ProbeResult {
+                ok: false,
+                base_url,
+                message: Some(format!("服务端暂时不可用（状态码 {code}），请稍后重试。")),
+            })
+        }
+        Err(err) => {
+            logs.push(format!("启动探测失败: {err}"));
+            Ok(ProbeResult {
+                ok: false,
+                base_url,
+                message: Some("暂时连不上服务器，请检查网络或确认服务器地址是否正确。".to_string()),
+            })
+        }
+    }
 }
 
 #[tauri::command]
@@ -457,6 +505,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             sw_get_server_config,
+            sw_probe_server,
             sw_set_server_config,
             sw_open_settings,
             sw_navigate_main,

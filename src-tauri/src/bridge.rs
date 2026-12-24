@@ -19,6 +19,9 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {{
       return window.__TAURI__.core.invoke(cmd, args || {{}});
     }}
+    if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
+      return window.__TAURI_INTERNALS__.invoke(cmd, args || {{}});
+    }}
     return Promise.reject(new Error('桌面宿主接口未就绪'));
   }}
 
