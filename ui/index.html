@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>社工工作台</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="shell-wrap">
+    <div class="shell-card">
+      <div class="brand-mark">社</div>
+      <h1>社工工作台</h1>
+      <p id="statusText" class="muted">正在连接服务端…</p>
+      <p id="serverHint" class="server-hint"></p>
+
+      <div id="loadingBar" class="spinner" aria-hidden="true"></div>
+
+      <div id="errorActions" class="actions hidden">
+        <button id="btnRetry" class="btn primary" type="button">重试连接</button>
+        <button id="btnSettings" class="btn" type="button">切换服务器地址</button>
+        <button id="btnDiag" class="btn ghost" type="button">导出诊断日志</button>
+      </div>
+    </div>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>

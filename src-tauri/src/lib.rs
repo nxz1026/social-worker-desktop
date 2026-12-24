@@ -1,0 +1,471 @@
+mod bridge;
+mod config;
+mod diagnostics;
+mod office;
+
+use config::{origin_of, validate_base_url, validate_shortcut, AppConfig, ConfigState};
+use diagnostics::{export_diagnostics_file, LogBuffer};
+use office::{sha256_hex, split_sub_and_name, workspace_file_path, OfficeWatchRegistry, WatchEntry};
+use reqwest::multipart::{Form, Part};
+use serde::Serialize;
+use std::fs;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, Webview, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenFileResult {
+    ok: bool,
+    watch_id: Option<String>,
+    local_path: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncResult {
+    ok: bool,
+    path: Option<String>,
+    backup_path: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticsResult {
+    ok: bool,
+    local_log_path: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickedFile {
+    name: String,
+    size: u64,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickFilesResult {
+    ok: bool,
+    files: Vec<PickedFile>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OkResult {
+    ok: bool,
+}
+
+fn verify_caller_origin(webview: &Webview, base_url: &str) -> Result<(), String> {
+    let url = webview.url().map_err(|e| format!("无法获取来源地址: {e}"))?;
+    let cur = origin_of(url.as_str()).unwrap_or_default();
+    let allowed = origin_of(base_url).unwrap_or_default();
+    let is_local = cur == "tauri://localhost"
+        || cur == "http://tauri.localhost"
+        || cur == "https://tauri.localhost";
+    if is_local || (!allowed.is_empty() && cur == allowed) {
+        Ok(())
+    } else {
+        Err("已拒绝非受信任来源的桌面接口调用".to_string())
+    }
+}
+
+fn show_main_and_hash(app: &AppHandle, hash: Option<&str>) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        if let Some(h) = hash {
+            let h_json = serde_json::to_string(h).unwrap_or_else(|_| "\"#/dashboard\"".to_string());
+            let _ = win.eval(&format!("try {{ location.hash = {h_json}; }} catch (e) {{}}"));
+        }
+    }
+}
+
+fn open_settings_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+        .title("客户端设置 · 社工工作台")
+        .inner_size(520.0, 480.0)
+        .resizable(false)
+        .center()
+        .build()
+        .map_err(|e| format!("打开设置窗口失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn sw_get_server_config(cfg: State<'_, ConfigState>) -> AppConfig {
+    cfg.get()
+}
+
+#[tauri::command]
+fn sw_set_server_config(
+    app: AppHandle,
+    cfg_state: State<'_, ConfigState>,
+    logs: State<'_, Arc<LogBuffer>>,
+    base_url: Option<String>,
+    floating_shortcut: Option<String>,
+    auto_sync_prompt: Option<bool>,
+) -> Result<AppConfig, String> {
+    let mut next = cfg_state.get();
+    let old_base = next.base_url.clone();
+    if let Some(raw_url) = base_url {
+        next.base_url = validate_base_url(&raw_url)?;
+    }
+    if let Some(raw_sc) = floating_shortcut {
+        next.floating_shortcut = validate_shortcut(&raw_sc)?;
+    }
+    if let Some(flag) = auto_sync_prompt {
+        next.auto_sync_prompt = flag;
+    }
+    let saved = cfg_state.save(next)?;
+    logs.push(format!("已更新配置: base_url={}, shortcut={}", saved.base_url, saved.floating_shortcut));
+    if saved.base_url != old_base {
+        // 切换服务端域名后重建注入脚本需要重启提示；同时先跳转至新域名提示用户
+        if let Some(win) = app.get_webview_window("main") {
+            let target = format!("{}/app/#/dashboard", saved.base_url);
+            let _ = win.eval(&format!("location.replace({});", serde_json::to_string(&target).unwrap()));
+        }
+        app.restart();
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn sw_open_settings(app: AppHandle) -> Result<(), String> {
+    open_settings_window(&app)
+}
+
+#[tauri::command]
+fn sw_navigate_main(app: AppHandle, cfg_state: State<'_, ConfigState>, hash: String) -> Result<(), String> {
+    let cfg = cfg_state.get();
+    let safe_hash = if hash.starts_with('#') { hash } else { format!("#/{hash}") };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        let target = format!("{}/app/{safe_hash}", cfg.base_url);
+        let _ = win.eval(&format!("location.replace({});", serde_json::to_string(&target).unwrap()));
+    }
+    if let Some(s) = app.get_webview_window("settings") {
+        let _ = s.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn sw_open_file(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    registry: State<'_, OfficeWatchRegistry>,
+    logs: State<'_, Arc<LogBuffer>>,
+    url: String,
+    filename: String,
+    project: String,
+    activity: String,
+    rel_path: String,
+    watch_for_sync: bool,
+    token: String,
+) -> Result<OpenFileResult, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+
+    let full_url = if url.starts_with("http://") || url.starts_with("https://") {
+        url
+    } else {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("初始化下载器失败: {e}"))?;
+
+    let mut req = client.get(&full_url);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("下载文件失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: None,
+            message: Some(format!("下载失败（状态码 {}）", resp.status().as_u16())),
+        });
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取文件内容失败: {e}"))?;
+    let local_path = workspace_file_path(&app, &project, &activity, &rel_path, &filename);
+    fs::write(&local_path, &bytes).map_err(|e| format!("保存本地临时文件失败: {e}"))?;
+    let sha = sha256_hex(&bytes);
+
+    app.opener()
+        .open_path(local_path.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("无法拉起本地 WPS/Word 打开文件: {e}"))?;
+
+    let mut watch_id_out = None;
+    if watch_for_sync && !project.trim().is_empty() && !activity.trim().is_empty() && !rel_path.trim().is_empty() {
+        let wid = sha256_hex(format!("{project}|{activity}|{rel_path}").as_bytes())[..16].to_string();
+        let entry = WatchEntry {
+            watch_id: wid.clone(),
+            local_path: local_path.clone(),
+            filename: filename.clone(),
+            project,
+            activity,
+            rel_path,
+            last_sha256: sha,
+        };
+        if let Err(e) = registry.register(app.clone(), entry, Arc::clone(&logs)) {
+            logs.push(format!("注册文件修改监听失败: {e}"));
+        } else {
+            logs.push(format!("已打开并监听文档: {filename}"));
+            watch_id_out = Some(wid);
+        }
+    }
+
+    Ok(OpenFileResult {
+        ok: true,
+        watch_id: watch_id_out,
+        local_path: Some(local_path.to_string_lossy().to_string()),
+        message: None,
+    })
+}
+
+#[tauri::command]
+async fn sw_sync_modified_file(
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    registry: State<'_, OfficeWatchRegistry>,
+    logs: State<'_, Arc<LogBuffer>>,
+    watch_id: String,
+    token: String,
+) -> Result<SyncResult, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+
+    let entry = registry
+        .get(&watch_id)
+        .ok_or_else(|| "未找到该文件的本地编辑记录".to_string())?;
+    let bytes = fs::read(&entry.local_path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+    let (sub, upload_name) = split_sub_and_name(&entry.rel_path, &entry.filename);
+
+    let proj_enc = url::form_urlencoded::byte_serialize(entry.project.as_bytes()).collect::<String>();
+    let act_enc = url::form_urlencoded::byte_serialize(entry.activity.as_bytes()).collect::<String>();
+    let upload_url = format!(
+        "{}/sw-api/api/projects/{}/activities/{}/upload",
+        cfg.base_url.trim_end_matches('/'),
+        proj_enc.replace('+', "%20"),
+        act_enc.replace('+', "%20"),
+    );
+
+    let part = Part::bytes(bytes.clone()).file_name(upload_name);
+    let form = Form::new()
+        .text("sub", sub)
+        .text("overwrite", "true")
+        .part("file", part);
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("初始化上传器失败: {e}"))?;
+
+    let mut req = client.post(&upload_url).multipart(form);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("同步上传失败: {e}"))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = val
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("同步失败（状态码 {}）", status.as_u16()));
+        return Ok(SyncResult {
+            ok: false,
+            path: None,
+            backup_path: None,
+            message: Some(msg),
+        });
+    }
+
+    registry.update_hash(&watch_id, sha256_hex(&bytes));
+    logs.push(format!("已同步本地修改回工作台: {}", entry.filename));
+    Ok(SyncResult {
+        ok: true,
+        path: val.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        backup_path: val.get("backup_path").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        message: None,
+    })
+}
+
+#[tauri::command]
+fn sw_notify(app: AppHandle, title: String, body: String, _route: String) -> OkResult {
+    let _ = app.notification().builder().title(&title).body(&body).show();
+    OkResult { ok: true }
+}
+
+#[tauri::command]
+async fn sw_pick_files(app: AppHandle, mode: String, _accept: Vec<String>) -> PickFilesResult {
+    let picked = if mode == "folder" {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .into_iter()
+            .collect::<Vec<_>>()
+    } else {
+        app.dialog()
+            .file()
+            .blocking_pick_files()
+            .unwrap_or_default()
+    };
+    let mut files = Vec::new();
+    for p in picked {
+        if let Ok(path) = p.into_path() {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            files.push(PickedFile {
+                name,
+                size,
+                path: path.to_string_lossy().to_string(),
+            });
+        }
+    }
+    PickFilesResult { ok: true, files }
+}
+
+#[tauri::command]
+fn sw_export_diagnostics(
+    app: AppHandle,
+    cfg_state: State<'_, ConfigState>,
+    registry: State<'_, OfficeWatchRegistry>,
+    logs: State<'_, Arc<LogBuffer>>,
+) -> Result<DiagnosticsResult, String> {
+    let cfg = cfg_state.get();
+    let path = export_diagnostics_file(&app, &cfg.base_url, registry.count(), &logs)?;
+    let _ = app.opener().open_path(path.parent().unwrap_or(&path).to_string_lossy().to_string(), None::<&str>);
+    Ok(DiagnosticsResult {
+        ok: true,
+        local_log_path: Some(path.to_string_lossy().to_string()),
+        message: Some("诊断日志已导出（不包含任何账号密码或令牌）".to_string()),
+    })
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open_dash = MenuItem::with_id(app, "open_dash", "打开今日工作台", true, None::<&str>)?;
+    let open_cp = MenuItem::with_id(app, "open_cp", "打开 AI 助手", true, None::<&str>)?;
+    let open_cfg = MenuItem::with_id(app, "open_cfg", "服务器与快捷键设置", true, None::<&str>)?;
+    let export_log = MenuItem::with_id(app, "export_log", "导出诊断日志", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &open_cfg, &export_log, &quit])?;
+
+    let mut builder = TrayIconBuilder::new().menu(&menu).tooltip("社工工作台");
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder
+        .on_menu_event(|app, ev| match ev.id.as_ref() {
+            "open_dash" => show_main_and_hash(app, Some("#/dashboard")),
+            "open_cp" => show_main_and_hash(app, Some("#/copilot")),
+            "open_cfg" => {
+                let _ = open_settings_window(app);
+            }
+            "export_log" => {
+                let cfg = app.state::<ConfigState>().get();
+                let count = app.state::<OfficeWatchRegistry>().count();
+                let logs = app.state::<Arc<LogBuffer>>();
+                if let Ok(path) = export_diagnostics_file(app, &cfg.base_url, count, &logs) {
+                    let _ = app.opener().open_path(
+                        path.parent().unwrap_or(&path).to_string_lossy().to_string(),
+                        None::<&str>,
+                    );
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, ev| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                show_main_and_hash(tray.app_handle(), None);
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let cfg_state = ConfigState::load(app.handle());
+            let init_cfg = cfg_state.get();
+            let logs = Arc::new(LogBuffer::new());
+            logs.push(format!("启动桌面客户端 v{} ({})", env!("CARGO_PKG_VERSION"), init_cfg.base_url));
+            app.manage(cfg_state);
+            app.manage(OfficeWatchRegistry::new());
+            app.manage(logs);
+
+            // 通过 initialization_script 创建主窗口：确保跳转到远程 https://<host>/app/ 后
+            // 以及任何刷新/路由切换时 window.SW_HOST 均在页面 JS 之前完成注入
+            let script = bridge::build_init_script(&init_cfg.base_url, env!("CARGO_PKG_VERSION"));
+            let _main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("社工工作台")
+                .inner_size(1280.0, 820.0)
+                .min_inner_size(960.0, 640.0)
+                .center()
+                .resizable(true)
+                .initialization_script(&script)
+                .build()?;
+            // 注册托盘
+            let _ = setup_tray(app.handle());
+            Ok(())
+        })
+        .on_window_event(|win, ev| {
+            // 关闭主窗口默认最小化到托盘，保持后台监听
+            if win.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = ev {
+                    api.prevent_close();
+                    let _ = win.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            sw_get_server_config,
+            sw_set_server_config,
+            sw_open_settings,
+            sw_navigate_main,
+            sw_open_file,
+            sw_sync_modified_file,
+            sw_notify,
+            sw_pick_files,
+            sw_export_diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动社工工作台桌面客户端失败");
+}

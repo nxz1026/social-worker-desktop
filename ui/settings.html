@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>客户端设置 · 社工工作台</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="shell-wrap">
+    <form id="settingsForm" class="shell-card settings-card" action="javascript:void(0)">
+      <h1>客户端设置</h1>
+      <p class="muted">修改服务器地址后将重新连接；快捷键配置将在 M2 悬浮框中自动生效。</p>
+
+      <label class="field">
+        <span>服务器地址（HTTPS 域名）</span>
+        <input id="baseUrl" type="url" placeholder="https://shegong.me" required>
+        <small class="help">支持机构私有化 Docker + A 记录域名，默认 https://shegong.me</small>
+      </label>
+
+      <label class="field">
+        <span>悬浮框全局快捷键（默认 Alt+Space）</span>
+        <input id="floatingShortcut" type="text" placeholder="Alt+Space" required>
+        <small class="help">示例：Alt+Space、Ctrl+Shift+K（按组合键也可快速填写）</small>
+      </label>
+
+      <label class="check-row">
+        <input id="autoSyncPrompt" type="checkbox" checked>
+        <span>本地 WPS/Word 保存后提示同步回工作台</span>
+      </label>
+
+      <div id="msgBox" class="msg hidden"></div>
+
+      <div class="actions">
+        <button class="btn primary" type="submit">保存并应用</button>
+        <button id="btnExportLogs" class="btn" type="button">导出诊断日志</button>
+        <button id="btnBackHome" class="btn ghost" type="button">返回工作台</button>
+      </div>
+    </form>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>
