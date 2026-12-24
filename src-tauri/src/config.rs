@@ -4,9 +4,18 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use url::Url;
+use uuid::Uuid;
 
 pub const DEFAULT_BASE_URL: &str = "https://shegong.me";
 pub const DEFAULT_SHORTCUT: &str = "Alt+Space";
+
+fn default_client_id() -> String {
+    format!("win-{}", &Uuid::new_v4().simple().to_string()[..8])
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +23,10 @@ pub struct AppConfig {
     pub base_url: String,
     pub floating_shortcut: String,
     pub auto_sync_prompt: bool,
+    #[serde(default = "default_client_id")]
+    pub client_id: String,
+    #[serde(default = "default_true")]
+    pub auto_upload_logs: bool,
 }
 
 impl Default for AppConfig {
@@ -22,6 +35,8 @@ impl Default for AppConfig {
             base_url: DEFAULT_BASE_URL.to_string(),
             floating_shortcut: DEFAULT_SHORTCUT.to_string(),
             auto_sync_prompt: true,
+            client_id: default_client_id(),
+            auto_upload_logs: true,
         }
     }
 }
@@ -39,6 +54,7 @@ impl ConfigState {
             .unwrap_or_else(|_| PathBuf::from("."));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("config.json");
+        let mut need_persist = false;
         let cfg = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
@@ -47,17 +63,30 @@ impl ConfigState {
                     c.base_url = norm;
                 } else {
                     c.base_url = DEFAULT_BASE_URL.to_string();
+                    need_persist = true;
                 }
                 if validate_shortcut(&c.floating_shortcut).is_err() {
                     c.floating_shortcut = DEFAULT_SHORTCUT.to_string();
+                    need_persist = true;
+                }
+                if c.client_id.trim().is_empty() {
+                    c.client_id = default_client_id();
+                    need_persist = true;
                 }
                 c
             })
-            .unwrap_or_default();
-        Self {
-            config: Mutex::new(cfg),
+            .unwrap_or_else(|| {
+                need_persist = true;
+                AppConfig::default()
+            });
+        let state = Self {
+            config: Mutex::new(cfg.clone()),
             path,
+        };
+        if need_persist {
+            let _ = state.save(cfg);
         }
+        state
     }
 
     pub fn get(&self) -> AppConfig {

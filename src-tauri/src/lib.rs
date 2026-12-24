@@ -2,12 +2,14 @@ mod bridge;
 mod config;
 mod diagnostics;
 mod office;
+mod telemetry;
 
 use config::{origin_of, validate_base_url, validate_shortcut, AppConfig, ConfigState};
 use diagnostics::{export_diagnostics_file, LogBuffer};
 use office::{sha256_hex, split_sub_and_name, workspace_file_path, OfficeWatchRegistry, WatchEntry};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::fs;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -16,6 +18,8 @@ use tauri::{AppHandle, Manager, State, Webview, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
+use telemetry::TelemetryState;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +118,69 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub async fn check_for_update(app: &AppHandle, install_if_found: bool) -> Result<Value, String> {
+    let tel = app.state::<Arc<TelemetryState>>().inner().clone();
+    let updater = app.updater().map_err(|e| format!("初始化更新器失败: {e}"))?;
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let new_ver = update.version.clone();
+            tel.enqueue("info", "updater", format!("发现新版本: v{new_ver}"), json!({ "version": new_ver }));
+            if install_if_found {
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("发现新版本，正在后台更新")
+                    .body(format!("社工工作台 v{new_ver} 下载完成后将自动重启。"))
+                    .show();
+                update
+                    .download_and_install(|_, _| {}, || {})
+                    .await
+                    .map_err(|e| format!("下载或安装更新失败: {e}"))?;
+                tel.enqueue("info", "updater", format!("更新安装完成，即将重启至 v{new_ver}"), json!({}));
+                app.restart();
+            }
+            Ok(json!({ "ok": true, "hasUpdate": true, "version": new_ver }))
+        }
+        Ok(None) => Ok(json!({ "ok": true, "hasUpdate": false, "version": env!("CARGO_PKG_VERSION") })),
+        Err(err) => {
+            tel.enqueue("warn", "updater", format!("检查更新失败: {err}"), json!({}));
+            Err(format!("检查更新失败: {err}"))
+        }
+    }
+}
+
+#[tauri::command]
+fn sw_register_session(tel: State<'_, Arc<TelemetryState>>, token: String) -> OkResult {
+    tel.set_token(token);
+    OkResult { ok: true }
+}
+
+#[tauri::command]
+fn sw_client_log(
+    tel: State<'_, Arc<TelemetryState>>,
+    level: String,
+    category: String,
+    message: String,
+    detail: Option<Value>,
+) -> OkResult {
+    tel.enqueue(&level, &category, message, detail.unwrap_or_else(|| json!({})));
+    OkResult { ok: true }
+}
+
+#[tauri::command]
+async fn sw_check_update(app: AppHandle) -> Result<Value, String> {
+    check_for_update(&app, true).await
+}
+
+#[tauri::command]
+fn sw_open_devtools(app: AppHandle) -> OkResult {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        win.open_devtools();
+    }
+    OkResult { ok: true }
+}
+
 #[tauri::command]
 fn sw_get_server_config(cfg: State<'_, ConfigState>) -> AppConfig {
     cfg.get()
@@ -122,7 +189,7 @@ fn sw_get_server_config(cfg: State<'_, ConfigState>) -> AppConfig {
 #[tauri::command]
 async fn sw_probe_server(
     cfg_state: State<'_, ConfigState>,
-    logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
 ) -> Result<ProbeResult, String> {
     let base_url = cfg_state.get().base_url;
     let probe_url = format!("{}/app/", base_url.trim_end_matches('/'));
@@ -132,7 +199,7 @@ async fn sw_probe_server(
         .map_err(|e| format!("网络组件初始化失败: {e}"))?;
     match client.get(&probe_url).send().await {
         Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => {
-            logs.push(format!("启动探测成功: {probe_url}"));
+            tel.enqueue("info", "startup", format!("启动探测成功: {probe_url}"), json!({}));
             Ok(ProbeResult {
                 ok: true,
                 base_url,
@@ -141,7 +208,7 @@ async fn sw_probe_server(
         }
         Ok(resp) => {
             let code = resp.status().as_u16();
-            logs.push(format!("启动探测返回异常状态: {code} ({probe_url})"));
+            tel.enqueue("warn", "startup", format!("启动探测返回异常状态: {code}"), json!({ "status": code }));
             Ok(ProbeResult {
                 ok: false,
                 base_url,
@@ -149,7 +216,7 @@ async fn sw_probe_server(
             })
         }
         Err(err) => {
-            logs.push(format!("启动探测失败: {err}"));
+            tel.enqueue("error", "startup", format!("启动探测失败: {err}"), json!({}));
             Ok(ProbeResult {
                 ok: false,
                 base_url,
@@ -163,7 +230,7 @@ async fn sw_probe_server(
 fn sw_set_server_config(
     app: AppHandle,
     cfg_state: State<'_, ConfigState>,
-    logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
     base_url: Option<String>,
     floating_shortcut: Option<String>,
     auto_sync_prompt: Option<bool>,
@@ -180,9 +247,13 @@ fn sw_set_server_config(
         next.auto_sync_prompt = flag;
     }
     let saved = cfg_state.save(next)?;
-    logs.push(format!("已更新配置: base_url={}, shortcut={}", saved.base_url, saved.floating_shortcut));
+    tel.enqueue(
+        "info",
+        "config",
+        format!("已更新配置: base_url={}, shortcut={}", saved.base_url, saved.floating_shortcut),
+        json!({}),
+    );
     if saved.base_url != old_base {
-        // 切换服务端域名后重建注入脚本需要重启提示；同时先跳转至新域名提示用户
         if let Some(win) = app.get_webview_window("main") {
             let target = format!("{}/app/#/dashboard", saved.base_url);
             let _ = win.eval(&format!("location.replace({});", serde_json::to_string(&target).unwrap()));
@@ -213,12 +284,16 @@ fn sw_navigate_main(app: AppHandle, cfg_state: State<'_, ConfigState>, hash: Str
     Ok(())
 }
 
-fn open_local_file_with_fallback(app: &AppHandle, local_path: &std::path::Path, logs: &LogBuffer) -> Result<(), String> {
+fn open_local_file_with_fallback(
+    app: &AppHandle,
+    local_path: &std::path::Path,
+    tel: &TelemetryState,
+) -> Result<(), String> {
     let path_str = local_path.to_string_lossy().to_string();
     match app.opener().open_path(&path_str, None::<&str>) {
         Ok(()) => return Ok(()),
         Err(err) => {
-            logs.push(format!("opener 打开失败，尝试系统回退: {err}"));
+            tel.enqueue("warn", "office", format!("opener 打开失败，尝试系统回退: {err}"), json!({}));
         }
     }
     #[cfg(target_os = "windows")]
@@ -230,7 +305,7 @@ fn open_local_file_with_fallback(app: &AppHandle, local_path: &std::path::Path, 
             .spawn()
             .is_ok()
         {
-            logs.push("已通过 Windows explorer 回退打开本地文件".to_string());
+            tel.enqueue("info", "office", "已通过 Windows explorer 回退打开本地文件", json!({}));
             return Ok(());
         }
         if std::process::Command::new("cmd")
@@ -239,7 +314,7 @@ fn open_local_file_with_fallback(app: &AppHandle, local_path: &std::path::Path, 
             .spawn()
             .is_ok()
         {
-            logs.push("已通过 Windows start 回退打开本地文件".to_string());
+            tel.enqueue("info", "office", "已通过 Windows start 回退打开本地文件", json!({}));
             return Ok(());
         }
     }
@@ -253,6 +328,7 @@ async fn sw_open_file(
     cfg_state: State<'_, ConfigState>,
     registry: State<'_, OfficeWatchRegistry>,
     logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
     url: String,
     filename: String,
     project: String,
@@ -264,7 +340,12 @@ async fn sw_open_file(
     let cfg = cfg_state.get();
     if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
         let caller = webview.url().map(|u| u.to_string()).unwrap_or_default();
-        logs.push(format!("sw_open_file 来源校验拒绝: caller={caller}, expected={}", cfg.base_url));
+        tel.enqueue(
+            "error",
+            "office",
+            format!("sw_open_file 来源校验拒绝: caller={caller}"),
+            json!({ "expected": cfg.base_url }),
+        );
         return Ok(OpenFileResult {
             ok: false,
             watch_id: None,
@@ -273,12 +354,15 @@ async fn sw_open_file(
         });
     }
 
+    if !token.trim().is_empty() {
+        tel.set_token(token.clone());
+    }
     let full_url = if url.starts_with("http://") || url.starts_with("https://") {
         url
     } else {
         format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
     };
-    logs.push(format!("准备打开本地文档: {filename} ({full_url})"));
+    tel.enqueue("info", "office", format!("准备打开本地文档: {filename}"), json!({ "project": project, "activity": activity }));
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
@@ -286,13 +370,8 @@ async fn sw_open_file(
     {
         Ok(c) => c,
         Err(e) => {
-            logs.push(format!("初始化下载器失败: {e}"));
-            return Ok(OpenFileResult {
-                ok: false,
-                watch_id: None,
-                local_path: None,
-                message: Some(format!("初始化下载器失败: {e}")),
-            });
+            tel.enqueue("error", "office", format!("初始化下载器失败: {e}"), json!({}));
+            return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("初始化下载器失败: {e}")) });
         }
     };
 
@@ -303,52 +382,32 @@ async fn sw_open_file(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            logs.push(format!("下载请求失败: {e}"));
-            return Ok(OpenFileResult {
-                ok: false,
-                watch_id: None,
-                local_path: None,
-                message: Some(format!("下载文件失败: {e}")),
-            });
+            tel.enqueue("error", "office", format!("下载请求失败: {e}"), json!({ "filename": filename }));
+            return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("下载文件失败: {e}")) });
         }
     };
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        logs.push(format!("下载返回非 2xx 状态: {code}"));
-        return Ok(OpenFileResult {
-            ok: false,
-            watch_id: None,
-            local_path: None,
-            message: Some(format!("下载失败（状态码 {code}）")),
-        });
+        tel.enqueue("error", "office", format!("下载返回非 2xx 状态: {code}"), json!({ "status": code, "filename": filename }));
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("下载失败（状态码 {code}）")) });
     }
     let bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
-            logs.push(format!("读取下载内容失败: {e}"));
-            return Ok(OpenFileResult {
-                ok: false,
-                watch_id: None,
-                local_path: None,
-                message: Some(format!("读取文件内容失败: {e}")),
-            });
+            tel.enqueue("error", "office", format!("读取下载内容失败: {e}"), json!({}));
+            return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("读取文件内容失败: {e}")) });
         }
     };
     let local_path = workspace_file_path(&app, &project, &activity, &rel_path, &filename);
     if let Err(e) = fs::write(&local_path, &bytes) {
-        logs.push(format!("写入本地缓存失败: {e}"));
-        return Ok(OpenFileResult {
-            ok: false,
-            watch_id: None,
-            local_path: None,
-            message: Some(format!("保存本地临时文件失败: {e}")),
-        });
+        tel.enqueue("error", "office", format!("写入本地缓存失败: {e}"), json!({}));
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("保存本地临时文件失败: {e}")) });
     }
     let sha = sha256_hex(&bytes);
-    logs.push(format!("文件已缓存: {} ({} bytes)", local_path.to_string_lossy(), bytes.len()));
+    tel.enqueue("info", "office", format!("文件已缓存: {filename} ({} bytes)", bytes.len()), json!({}));
 
-    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &logs) {
-        logs.push(msg.clone());
+    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
+        tel.enqueue("error", "office", msg.clone(), json!({ "filename": filename }));
         return Ok(OpenFileResult {
             ok: false,
             watch_id: None,
@@ -370,9 +429,8 @@ async fn sw_open_file(
             last_sha256: sha,
         };
         if let Err(e) = registry.register(app.clone(), entry, Arc::clone(&logs)) {
-            logs.push(format!("注册文件修改监听失败: {e}"));
+            tel.enqueue("warn", "office", format!("注册文件修改监听失败: {e}"), json!({}));
         } else {
-            logs.push(format!("已打开并监听文档: {filename}"));
             watch_id_out = Some(wid);
         }
     }
@@ -390,12 +448,15 @@ async fn sw_sync_modified_file(
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
     registry: State<'_, OfficeWatchRegistry>,
-    logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
     watch_id: String,
     token: String,
 ) -> Result<SyncResult, String> {
     let cfg = cfg_state.get();
     verify_caller_origin(&webview, &cfg.base_url)?;
+    if !token.trim().is_empty() {
+        tel.set_token(token.clone());
+    }
 
     let entry = registry
         .get(&watch_id)
@@ -429,23 +490,19 @@ async fn sw_sync_modified_file(
     }
     let resp = req.send().await.map_err(|e| format!("同步上传失败: {e}"))?;
     let status = resp.status();
-    let val: serde_json::Value = resp.json().await.unwrap_or_default();
+    let val: Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {
         let msg = val
             .get("detail")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("同步失败（状态码 {}）", status.as_u16()));
-        return Ok(SyncResult {
-            ok: false,
-            path: None,
-            backup_path: None,
-            message: Some(msg),
-        });
+        tel.enqueue("error", "office", format!("同步上传失败: {msg}"), json!({ "filename": entry.filename }));
+        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(msg) });
     }
 
     registry.update_hash(&watch_id, sha256_hex(&bytes));
-    logs.push(format!("已同步本地修改回工作台: {}", entry.filename));
+    tel.enqueue("info", "office", format!("已同步本地修改回工作台: {}", entry.filename), json!({}));
     Ok(SyncResult {
         ok: true,
         path: val.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -499,8 +556,10 @@ fn sw_export_diagnostics(
     cfg_state: State<'_, ConfigState>,
     registry: State<'_, OfficeWatchRegistry>,
     logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
 ) -> Result<DiagnosticsResult, String> {
     let cfg = cfg_state.get();
+    tel.trigger_flush();
     let path = export_diagnostics_file(&app, &cfg.base_url, registry.count(), &logs)?;
     let _ = app.opener().open_path(path.parent().unwrap_or(&path).to_string_lossy().to_string(), None::<&str>);
     Ok(DiagnosticsResult {
@@ -514,9 +573,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_dash = MenuItem::with_id(app, "open_dash", "打开今日工作台", true, None::<&str>)?;
     let open_cp = MenuItem::with_id(app, "open_cp", "打开 AI 助手", true, None::<&str>)?;
     let open_cfg = MenuItem::with_id(app, "open_cfg", "服务器与快捷键设置", true, None::<&str>)?;
+    let check_upd = MenuItem::with_id(app, "check_upd", "检查更新", true, None::<&str>)?;
+    let open_dev = MenuItem::with_id(app, "open_dev", "打开调试工具 (DevTools)", true, None::<&str>)?;
     let export_log = MenuItem::with_id(app, "export_log", "导出诊断日志", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &open_cfg, &export_log, &quit])?;
+    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &open_cfg, &check_upd, &open_dev, &export_log, &quit])?;
 
     let mut builder = TrayIconBuilder::new().menu(&menu).tooltip("社工工作台");
     if let Some(icon) = app.default_window_icon() {
@@ -528,6 +589,36 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "open_cp" => show_main_and_hash(app, Some("#/copilot")),
             "open_cfg" => {
                 let _ = open_settings_window(app);
+            }
+            "check_upd" => {
+                let app_c = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    match check_for_update(&app_c, true).await {
+                        Ok(v) if v.get("hasUpdate").and_then(|x| x.as_bool()) == Some(false) => {
+                            let _ = app_c
+                                .notification()
+                                .builder()
+                                .title("已是最新版本")
+                                .body(format!("当前版本 v{}", env!("CARGO_PKG_VERSION")))
+                                .show();
+                        }
+                        Err(e) => {
+                            let _ = app_c
+                                .notification()
+                                .builder()
+                                .title("检查更新失败")
+                                .body(&e)
+                                .show();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            "open_dev" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    win.open_devtools();
+                }
             }
             "export_log" => {
                 let cfg = app.state::<ConfigState>().get();
@@ -563,32 +654,45 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let cfg_state = ConfigState::load(app.handle());
             let init_cfg = cfg_state.get();
             let logs = Arc::new(LogBuffer::new());
-            logs.push(format!("启动桌面客户端 v{} ({})", env!("CARGO_PKG_VERSION"), init_cfg.base_url));
+            let tel = Arc::new(TelemetryState::new(Arc::clone(&logs)));
+            tel.enqueue(
+                "info",
+                "startup",
+                format!("启动桌面客户端 v{} ({})", env!("CARGO_PKG_VERSION"), init_cfg.client_id),
+                json!({ "base_url": init_cfg.base_url }),
+            );
             app.manage(cfg_state);
             app.manage(OfficeWatchRegistry::new());
             app.manage(logs);
+            app.manage(tel);
 
-            // 通过 initialization_script 创建主窗口：确保跳转到远程 https://<host>/app/ 后
-            // 以及任何刷新/路由切换时 window.SW_HOST 均在页面 JS 之前完成注入
             let script = bridge::build_init_script(&init_cfg.base_url, env!("CARGO_PKG_VERSION"));
             let _main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("社工工作台")
-                .inner_size(1280.0, 820.0)
+                .inner_size(1340.0, 860.0)
                 .min_inner_size(960.0, 640.0)
                 .center()
                 .resizable(true)
                 .initialization_script(&script)
                 .build()?;
-            // 注册托盘
+
             let _ = setup_tray(app.handle());
+            telemetry::spawn_telemetry_loops(app.handle().clone());
+
+            // 启动 8 秒后静默检查一次更新
+            let app_upd = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                let _ = check_for_update(&app_upd, true).await;
+            });
             Ok(())
         })
         .on_window_event(|win, ev| {
-            // 关闭主窗口默认最小化到托盘，保持后台监听
             if win.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = ev {
                     api.prevent_close();
@@ -597,6 +701,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            sw_register_session,
+            sw_client_log,
+            sw_check_update,
+            sw_open_devtools,
             sw_get_server_config,
             sw_probe_server,
             sw_set_server_config,

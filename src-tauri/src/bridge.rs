@@ -4,7 +4,7 @@ use crate::config::origin_of;
 pub fn build_init_script(base_url: &str, version: &str) -> String {
     let allowed_origin = origin_of(base_url).unwrap_or_else(|| "https://shegong.me".to_string());
     let origin_json = serde_json::to_string(&allowed_origin).unwrap_or_else(|_| "\"https://shegong.me\"".to_string());
-    let ver_json = serde_json::to_string(version).unwrap_or_else(|_| "\"0.1.0\"".to_string());
+    let ver_json = serde_json::to_string(version).unwrap_or_else(|_| "\"0.2.0\"".to_string());
     format!(
         r#"(function () {{
   'use strict';
@@ -14,6 +14,8 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
   try {{ curOrigin = location.origin || ''; }} catch (e) {{}}
   var isLocalShell = curOrigin === 'tauri://localhost' || curOrigin === 'http://tauri.localhost' || curOrigin === 'https://tauri.localhost';
   if (!isLocalShell && curOrigin !== ALLOWED_ORIGIN) return;
+
+  try {{ document.documentElement.dataset.swHost = 'windows'; }} catch (e) {{}}
 
   function invoke(cmd, args) {{
     var p = null;
@@ -37,6 +39,39 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
   function readToken() {{
     try {{ return localStorage.getItem('sw_token') || ''; }} catch (e) {{ return ''; }}
   }}
+
+  var lastSyncedToken = null;
+  function syncTokenToHost() {{
+    var tok = readToken();
+    if (tok !== lastSyncedToken) {{
+      lastSyncedToken = tok;
+      invoke('sw_register_session', {{ token: tok }}).catch(function () {{}});
+    }}
+  }}
+  syncTokenToHost();
+  setInterval(syncTokenToHost, 10000);
+
+  // 自动捕获 WebView JS 异常上报至服务端，方便远程排障
+  function reportJsError(category, msg, detail) {{
+    invoke('sw_client_log', {{
+      level: 'error',
+      category: category,
+      message: String(msg || 'unknown js error'),
+      detail: detail || {{}}
+    }}).catch(function () {{}});
+  }}
+  window.addEventListener('error', function (ev) {{
+    reportJsError('js_error', ev.message || 'Script error', {{
+      filename: ev.filename || '',
+      lineno: ev.lineno || 0,
+      colno: ev.colno || 0
+    }});
+  }});
+  window.addEventListener('unhandledrejection', function (ev) {{
+    var r = ev.reason;
+    var msg = (r && r.message) ? r.message : String(r || 'Unhandled rejection');
+    reportJsError('js_promise', msg, {{}});
+  }});
 
   window.SW_HOST = {{
     platform: 'windows',
@@ -87,10 +122,15 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     }},
     uploadDiagnostics: function () {{
       return invoke('sw_export_diagnostics');
+    }},
+    checkUpdate: function () {{
+      return invoke('sw_check_update');
+    }},
+    openDevTools: function () {{
+      return invoke('sw_open_devtools');
     }}
   }};
 
-  // 将 Rust 文件修改事件转发为 Web 标准 CustomEvent
   function bindEvents() {{
     if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {{
       window.__TAURI__.event.listen('sw-host:file-modified', function (ev) {{
