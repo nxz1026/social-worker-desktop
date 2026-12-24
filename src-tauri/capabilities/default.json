@@ -6,6 +6,7 @@
   "windows": ["main", "settings"],
   "remote": {
     "urls": [
+      "https://shegong.me",
       "https://shegong.me/*",
       "https://shegong.me/**",
       "https://*.shegong.me/**",
@@ -25,6 +26,7 @@
     },
     "notification:default",
     "dialog:default",
-    "updater:default"
+    "updater:default",
+    "allow-sw-host"
   ]
 }
