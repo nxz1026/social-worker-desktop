@@ -5,6 +5,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
