@@ -99,6 +99,7 @@ struct ExcelSyncedPayload {
 pub struct OfficeWatchRegistry {
     entries: Arc<Mutex<HashMap<String, WatchEntry>>>,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
+    upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub fn is_file_locked(path: &Path) -> bool {
@@ -159,7 +160,16 @@ impl OfficeWatchRegistry {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
+            upload_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn upload_lock_for(&self, watch_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.upload_locks.lock().unwrap();
+        locks
+            .entry(watch_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn count(&self) -> usize {
@@ -227,6 +237,7 @@ impl OfficeWatchRegistry {
 
         let entries_ref = Arc::clone(&self.entries);
         let wid = watch_id.clone();
+        let upload_lock = self.upload_lock_for(&watch_id);
         let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
         let last_emit_ref = Arc::clone(&last_emit);
 
@@ -249,22 +260,24 @@ impl OfficeWatchRegistry {
             let wid_c = wid.clone();
             let logs_c = Arc::clone(&logs);
             let target_c = target_file.clone();
+            let lock_c = Arc::clone(&upload_lock);
 
             tauri::async_runtime::spawn(async move {
                 // 等待 WPS/Office 写入稳定（避开中间截断状态）
                 tokio::time::sleep(Duration::from_millis(1600)).await;
+                // 按 watch_id 串行化上传，避免连续 Ctrl+S 触发并发假 409 自冲突
+                let _upload_guard = lock_c.lock().await;
                 let Ok(bytes) = fs::read(&target_c) else { return };
                 if bytes.is_empty() {
                     return;
                 }
                 let new_sha = sha256_hex(&bytes);
                 let cur = {
-                    let mut guard = entries_c.lock().unwrap();
-                    let Some(c) = guard.get_mut(&wid_c) else { return };
+                    let guard = entries_c.lock().unwrap();
+                    let Some(c) = guard.get(&wid_c) else { return };
                     if c.last_sha256 == new_sha {
                         return;
                     }
-                    c.last_sha256 = new_sha.clone();
                     c.clone()
                 };
 
@@ -287,6 +300,7 @@ impl OfficeWatchRegistry {
                             let should_notify = {
                                 let mut guard = entries_c.lock().unwrap();
                                 if let Some(slot) = guard.get_mut(&wid_c) {
+                                    slot.last_sha256 = new_sha.clone();
                                     slot.base_sha256 = server_sha;
                                     let fire = slot
                                         .last_notify_at
@@ -469,6 +483,12 @@ pub async fn upload_entry_bytes(
         (full, f.part("file", part))
     };
 
+    if let Err(msg) = crate::config::verify_url_origin(&upload_url, base_url) {
+        return Err(SyncUploadErr {
+            is_conflict: false,
+            message: msg,
+        });
+    }
     let resp = client
         .post(&upload_url)
         .header("x-token", token.trim())

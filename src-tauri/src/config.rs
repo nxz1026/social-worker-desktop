@@ -139,6 +139,16 @@ pub fn origin_of(url_str: &str) -> Option<String> {
     Some(origin)
 }
 
+/// 校验目标 URL 的 Origin 与配置的 `base_url` 严格一致，防止 `x-token` 或本机文件被外发至任意第三方域名。
+pub fn verify_url_origin(target_url: &str, base_url: &str) -> Result<(), String> {
+    let target_origin = origin_of(target_url).ok_or_else(|| "目标地址格式无效".to_string())?;
+    let allowed_origin = origin_of(base_url).ok_or_else(|| "服务器基准地址无效".to_string())?;
+    if target_origin != allowed_origin {
+        return Err(format!("已拒绝向非受信任来源发起请求：{target_origin}"));
+    }
+    Ok(())
+}
+
 /// 将路径规范化为小写、正斜杠、无尾斜杠字符串，用于白名单前缀比较（跨平台单测友好）。
 pub fn normalize_dir_key(raw: &str) -> String {
     let mut s = raw.trim().replace('\\', "/");
@@ -259,5 +269,14 @@ mod tests {
         assert!(is_path_in_allowlist("d:\\sw_work\\23-活动\\计划书.docx", &allow));
         assert!(!is_path_in_allowlist("d:\\sw_work2\\a.docx", &allow));
         assert!(!is_path_in_allowlist("D:\\Other\\a.docx", &allow));
+    }
+
+    #[test]
+    fn test_verify_url_origin() {
+        assert!(verify_url_origin("https://shegong.me/sw-api/api/v7/inbox", "https://shegong.me").is_ok());
+        assert!(verify_url_origin("http://127.0.0.1:8001/api/v7/inbox", "http://127.0.0.1:8001").is_ok());
+        assert!(verify_url_origin("https://evil.example/steal", "https://shegong.me").is_err());
+        assert!(verify_url_origin("http://shegong.me/downgrade", "https://shegong.me").is_err());
+        assert!(verify_url_origin("http://127.0.0.1:9999/other", "http://127.0.0.1:8001").is_err());
     }
 }

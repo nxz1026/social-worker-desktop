@@ -7,13 +7,14 @@ mod telemetry;
 
 use config::{
     effective_allowlist, is_hard_blocked_path, is_path_in_allowlist, normalize_dir_key,
-    origin_of, validate_base_url, AppConfig, ConfigState,
+    origin_of, validate_base_url, verify_url_origin, AppConfig, ConfigState,
 };
 use diagnostics::{export_diagnostics_file, LogBuffer};
 use office::{sha256_hex, split_sub_and_name, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,40 @@ pub fn encode_path_segment(seg: &str) -> String {
 }
 
 struct PendingFilesState(Mutex<Vec<String>>);
+
+/// 记录经由原生文件对话框或 `--send-file` 显式授权读取的本机文件路径（规范化小写键）。
+struct ApprovedPathsState(Mutex<HashSet<String>>);
+
+impl ApprovedPathsState {
+    fn approve(&self, path: &str) {
+        let key = normalize_dir_key(path);
+        if !key.is_empty() {
+            self.0.lock().unwrap().insert(key);
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        let key = normalize_dir_key(path);
+        self.0.lock().unwrap().contains(&key)
+    }
+}
+
+fn verify_readable_local_path(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    approved: &ApprovedPathsState,
+    raw_path: &str,
+) -> Result<(), String> {
+    if let Some(reason) = is_hard_blocked_path(raw_path) {
+        return Err(reason);
+    }
+    let allowlist = effective_allowlist(app, cfg);
+    if is_path_in_allowlist(raw_path, &allowlist) || approved.contains(raw_path) {
+        Ok(())
+    } else {
+        Err("出于安全考虑，未授权读取该本地路径；请通过文件选择器选中或先授权其所在目录。".to_string())
+    }
+}
 
 fn extract_send_files(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -404,6 +439,7 @@ async fn sw_open_file(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
     registry: State<'_, OfficeWatchRegistry>,
     logs: State<'_, Arc<LogBuffer>>,
     tel: State<'_, Arc<TelemetryState>>,
@@ -440,20 +476,12 @@ async fn sw_open_file(
     } else {
         format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
     };
+    if let Err(err) = verify_url_origin(&full_url, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
     tel.enqueue("info", "office", format!("准备打开本地文档: {filename}"), json!({ "project": project, "activity": activity }));
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tel.enqueue("error", "office", format!("初始化下载器失败: {e}"), json!({}));
-            return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("初始化下载器失败: {e}")) });
-        }
-    };
-
-    let mut req = client.get(&full_url);
+    let mut req = http.0.get(&full_url).timeout(Duration::from_secs(90));
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
     }
@@ -531,6 +559,7 @@ async fn sw_open_deliverable(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
     registry: State<'_, OfficeWatchRegistry>,
     logs: State<'_, Arc<LogBuffer>>,
     tel: State<'_, Arc<TelemetryState>>,
@@ -574,20 +603,24 @@ async fn sw_open_deliverable(
             encode_path_segment(&unit_id),
             encode_path_segment(&deliverable_key)
         )
-    } else {
+    } else if sync_url.starts_with("http://") || sync_url.starts_with("https://") {
         sync_url
+    } else {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), sync_url.trim_start_matches('/'))
     };
+    if let Err(err) = verify_url_origin(&full_dl, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
+    if let Err(err) = verify_url_origin(&resolved_sync_url, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
     tel.enqueue(
         "info",
         "office",
         format!("准备打开 v7 交付物: {filename}"),
         json!({ "unit_id": unit_id, "deliverable_key": deliverable_key, "asset_id": asset_id }),
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| format!("初始化下载器失败: {e}"))?;
-    let mut req = client.get(&full_dl);
+    let mut req = http.0.get(&full_dl).timeout(Duration::from_secs(90));
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
     }
@@ -678,6 +711,7 @@ async fn sw_open_excel_sync(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
     registry: State<'_, OfficeWatchRegistry>,
     logs: State<'_, Arc<LogBuffer>>,
     tel: State<'_, Arc<TelemetryState>>,
@@ -701,11 +735,18 @@ async fn sw_open_excel_sync(
     } else {
         format!("{}/{}", cfg.base_url.trim_end_matches('/'), download_url.trim_start_matches('/'))
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| format!("初始化下载器失败: {e}"))?;
-    let mut req = client.get(&full_dl);
+    let full_import = if import_url.starts_with("http://") || import_url.starts_with("https://") {
+        import_url.clone()
+    } else {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), import_url.trim_start_matches('/'))
+    };
+    if let Err(err) = verify_url_origin(&full_dl, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
+    if let Err(err) = verify_url_origin(&full_import, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
+    let mut req = http.0.get(&full_dl).timeout(Duration::from_secs(60));
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
     }
@@ -749,6 +790,7 @@ async fn sw_open_print_pdf(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
     tel: State<'_, Arc<TelemetryState>>,
     url: String,
     filename: String,
@@ -763,11 +805,10 @@ async fn sw_open_print_pdf(
     } else {
         format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|e| format!("初始化下载器失败: {e}"))?;
-    let mut req = client.get(&full_url);
+    if let Err(err) = verify_url_origin(&full_url, &cfg.base_url) {
+        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
+    }
+    let mut req = http.0.get(&full_url).timeout(Duration::from_secs(90));
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
     }
@@ -835,8 +876,10 @@ fn sw_clear_pending_files(
 
 #[tauri::command]
 async fn sw_upload_local_file(
+    app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    approved: State<'_, ApprovedPathsState>,
     http: State<'_, HttpClientState>,
     project: String,
     activity: String,
@@ -846,6 +889,9 @@ async fn sw_upload_local_file(
 ) -> Result<SyncResult, String> {
     let cfg = cfg_state.get();
     verify_caller_origin(&webview, &cfg.base_url)?;
+    if let Err(reason) = verify_readable_local_path(&app, &cfg, &approved, &local_path) {
+        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(reason) });
+    }
     let path = std::path::Path::new(&local_path);
     if !path.is_file() {
         return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some("本地文件不存在".to_string()) });
@@ -885,8 +931,10 @@ async fn sw_upload_local_file(
 
 #[tauri::command]
 async fn sw_upload_to_inbox(
+    app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    approved: State<'_, ApprovedPathsState>,
     http: State<'_, HttpClientState>,
     project_id: String,
     unit_id: String,
@@ -906,6 +954,16 @@ async fn sw_upload_to_inbox(
             "message": "未提供待上传的本地文件"
         }));
     }
+    let resolved_url = match inbox_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
+        Some(u) => format!("{}/{}", cfg.base_url.trim_end_matches('/'), u.trim_start_matches('/')),
+        None => format!(
+            "{}/sw-api/api/v7/units/{}/inbox",
+            cfg.base_url.trim_end_matches('/'),
+            encode_path_segment(&unit_id)
+        ),
+    };
+    verify_url_origin(&resolved_url, &cfg.base_url)?;
     let mut form = Form::new().text(
         "auto_apply",
         if auto_apply.unwrap_or(true) { "true" } else { "false" },
@@ -913,6 +971,10 @@ async fn sw_upload_to_inbox(
     let mut uploaded_files: Vec<String> = Vec::new();
     let mut failed_files: Vec<Value> = Vec::new();
     for raw_path in local_paths {
+        if let Err(reason) = verify_readable_local_path(&app, &cfg, &approved, &raw_path) {
+            failed_files.push(json!({ "path": raw_path, "reason": reason }));
+            continue;
+        }
         let p = Path::new(&raw_path);
         if !p.is_file() {
             failed_files.push(json!({ "path": raw_path, "reason": "本地文件不存在" }));
@@ -942,15 +1004,6 @@ async fn sw_upload_to_inbox(
             "message": "没有可上传的有效本地文件"
         }));
     }
-    let resolved_url = match inbox_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
-        Some(u) => format!("{}/{}", cfg.base_url.trim_end_matches('/'), u.trim_start_matches('/')),
-        None => format!(
-            "{}/sw-api/api/v7/units/{}/inbox",
-            cfg.base_url.trim_end_matches('/'),
-            encode_path_segment(&unit_id)
-        ),
-    };
     let mut req = http
         .0
         .post(&resolved_url)
@@ -1008,7 +1061,7 @@ async fn sw_export_unit_to_local_dir(
         return Err(reason);
     }
     let allowlist = effective_allowlist(&app, &cfg);
-    if !force.unwrap_or(false) && !is_path_in_allowlist(&dir_str, &allowlist) {
+    if !is_path_in_allowlist(&dir_str, &allowlist) {
         return Ok(json!({
             "ok": false,
             "needsAuth": true,
@@ -1025,6 +1078,8 @@ async fn sw_export_unit_to_local_dir(
             encode_path_segment(&unit_id)
         ),
     };
+    verify_url_origin(&resolved_url, &cfg.base_url)?;
+    let _ = force;
     let mut req = http.0.get(&resolved_url).timeout(Duration::from_secs(180));
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
@@ -1148,25 +1203,36 @@ async fn sw_pick_files(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    approved: State<'_, ApprovedPathsState>,
     mode: String,
     _accept: Vec<String>,
 ) -> Result<PickFilesResult, String> {
     verify_caller_origin(&webview, &cfg_state.get().base_url)?;
-    let picked = if mode == "folder" {
-        app.dialog()
-            .file()
-            .blocking_pick_folder()
-            .into_iter()
-            .collect::<Vec<_>>()
-    } else {
-        app.dialog()
-            .file()
-            .blocking_pick_files()
-            .unwrap_or_default()
-    };
+    let app_c = app.clone();
+    let mode_c = mode.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        if mode_c == "folder" {
+            app_c
+                .dialog()
+                .file()
+                .blocking_pick_folder()
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            app_c
+                .dialog()
+                .file()
+                .blocking_pick_files()
+                .unwrap_or_default()
+        }
+    })
+    .await
+    .map_err(|e| format!("打开文件选择器失败: {e}"))?;
     let mut files = Vec::new();
     for p in picked {
         if let Ok(path) = p.into_path() {
+            let path_str = path.to_string_lossy().to_string();
+            approved.approve(&path_str);
             let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let name = path
                 .file_name()
@@ -1176,7 +1242,7 @@ async fn sw_pick_files(
             files.push(PickedFile {
                 name,
                 size,
-                path: path.to_string_lossy().to_string(),
+                path: path_str,
             });
         }
     }
@@ -1257,7 +1323,8 @@ fn sw_list_local_dir(
         return Err(reason);
     }
     let allowlist = effective_allowlist(&app, &cfg);
-    if !force.unwrap_or(false) && !is_path_in_allowlist(&resolved_str, &allowlist) {
+    let _ = force;
+    if !is_path_in_allowlist(&resolved_str, &allowlist) {
         return Ok(json!({
             "ok": false,
             "needsAuth": true,
@@ -1327,7 +1394,8 @@ async fn sw_save_file_to_local(
         return Err(reason);
     }
     let allowlist = effective_allowlist(&app, &cfg);
-    if !force.unwrap_or(false) && !is_path_in_allowlist(&dir_str, &allowlist) {
+    let _ = force;
+    if !is_path_in_allowlist(&dir_str, &allowlist) {
         return Ok(json!({
             "ok": false,
             "needsAuth": true,
@@ -1340,6 +1408,7 @@ async fn sw_save_file_to_local(
     } else {
         format!("{}/{}", cfg.base_url.trim_end_matches('/'), download_url.trim_start_matches('/'))
     };
+    verify_url_origin(&full_url, &cfg.base_url)?;
     let mut req = http.0.get(&full_url).timeout(Duration::from_secs(120));
     if !token.trim().is_empty() {
         req = req.header("x-token", token.trim());
@@ -1368,7 +1437,7 @@ async fn sw_save_file_to_local(
 }
 
 #[tauri::command]
-fn sw_authorize_local_dir(
+async fn sw_authorize_local_dir(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
@@ -1380,6 +1449,26 @@ fn sw_authorize_local_dir(
     let resolved_str = resolved.to_string_lossy().to_string();
     if let Some(reason) = is_hard_blocked_path(&resolved_str) {
         return Err(reason);
+    }
+    let app_c = app.clone();
+    let msg = format!("是否授权社工工作台读写以下本地目录？\n\n{resolved_str}");
+    let confirmed = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::MessageDialogButtons;
+        app_c
+            .dialog()
+            .message(msg)
+            .title("确认授权本地目录")
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show()
+    })
+    .await
+    .map_err(|e| format!("弹出授权确认框失败: {e}"))?;
+    if !confirmed {
+        return Ok(json!({
+            "ok": false,
+            "cancelled": true,
+            "authorizedDirs": cfg.authorized_dirs
+        }));
     }
     let key = normalize_dir_key(&resolved_str);
     if !cfg.authorized_dirs.iter().any(|d| normalize_dir_key(d) == key) {
@@ -1549,6 +1638,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let files = extract_send_files(&args);
+            let approved = app.state::<ApprovedPathsState>();
+            for f in &files {
+                approved.approve(f);
+            }
             show_main_and_hash(app, None);
             if !files.is_empty() {
                 let _ = app.emit_to("main", "sw-host:external-files", json!({ "paths": files }));
@@ -1580,7 +1673,13 @@ pub fn run() {
             app.manage(OfficeWatchRegistry::new());
             app.manage(logs);
             app.manage(tel);
+            let init_approved: HashSet<String> = init_files
+                .iter()
+                .map(|p| normalize_dir_key(p))
+                .filter(|s| !s.is_empty())
+                .collect();
             app.manage(PendingFilesState(Mutex::new(init_files)));
+            app.manage(ApprovedPathsState(Mutex::new(init_approved)));
             office::cleanup_stale_workspace(app.handle());
 
             let allowed_origin = origin_of(&init_cfg.base_url).unwrap_or_default();
