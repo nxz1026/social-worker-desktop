@@ -88,6 +88,41 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         token: readToken()
       }});
     }},
+    openDeliverable: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_open_deliverable', {{
+        unitId: String(o.unitId || ''),
+        projectId: String(o.projectId || ''),
+        deliverableKey: String(o.deliverableKey || ''),
+        assetId: String(o.assetId || ''),
+        downloadUrl: String(o.downloadUrl || ''),
+        syncUrl: String(o.syncUrl || ''),
+        filename: String(o.filename || 'document.docx'),
+        expectedSha256: String(o.expectedSha256 || ''),
+        token: readToken()
+      }});
+    }},
+    uploadToInbox: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_upload_to_inbox', {{
+        projectId: String(o.projectId || ''),
+        unitId: String(o.unitId || ''),
+        localPaths: Array.isArray(o.localPaths) ? o.localPaths : [],
+        inboxUrl: o.inboxUrl ? String(o.inboxUrl) : null,
+        autoApply: o.autoApply !== undefined ? Boolean(o.autoApply) : null,
+        token: readToken()
+      }});
+    }},
+    exportUnitToLocalDir: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_export_unit_to_local_dir', {{
+        unitId: String(o.unitId || ''),
+        zipUrl: o.zipUrl ? String(o.zipUrl) : null,
+        destDir: String(o.destDir || 'desktop'),
+        token: readToken(),
+        force: Boolean(o.force)
+      }});
+    }},
     openExcelSync: function (opts) {{
       var o = opts || {{}};
       return invoke('sw_open_excel_sync', {{
@@ -171,7 +206,7 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     openDevTools: function () {{
       return invoke('sw_open_devtools');
     }},
-    capabilities: ['local_fs', 'wps_sync', 'feishu_events'],
+    capabilities: ['local_fs', 'wps_sync', 'feishu_events', 'v7_deliverables'],
     listLocalDir: function (opts) {{
       var o = opts || {{}};
       return invoke('sw_list_local_dir', {{
@@ -208,6 +243,7 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
       var evNames = [
         'sw-host:file-modified',
         'sw-host:file-auto-synced',
+        'sw-host:deliverable-conflict',
         'sw-host:excel-synced',
         'sw-host:edit-state',
         'sw-host:external-files',

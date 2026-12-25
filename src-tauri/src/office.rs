@@ -32,7 +32,24 @@ pub struct WatchEntry {
     pub last_notify_at: Option<Instant>,
     pub registered_at: Instant,
     pub sync_url: Option<String>,
-    pub kind: String, // "file" | "satisfaction" | "people"
+    pub kind: String, // "file" | "deliverable" | "satisfaction" | "people"
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncUploadErr {
+    pub is_conflict: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliverableConflictPayload {
+    watch_id: String,
+    filename: String,
+    project: String,
+    activity: String,
+    rel_path: String,
+    message: String,
 }
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
@@ -164,7 +181,7 @@ impl OfficeWatchRegistry {
         let guard = self.entries.lock().unwrap();
         guard
             .values()
-            .filter(|e| e.kind == "file")
+            .filter(|e| e.kind == "file" || e.kind == "deliverable")
             .map(|e| ActiveEdit {
                 watch_id: e.watch_id.clone(),
                 project: e.project.clone(),
@@ -262,10 +279,15 @@ impl OfficeWatchRegistry {
                     let res = upload_entry_bytes(&http, &cfg.base_url, &cur, &bytes, &tok).await;
                     match res {
                         Ok(val) => {
+                            let server_sha = val
+                                .pointer("/asset/sha256")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| new_sha.clone());
                             let should_notify = {
                                 let mut guard = entries_c.lock().unwrap();
                                 if let Some(slot) = guard.get_mut(&wid_c) {
-                                    slot.base_sha256 = new_sha.clone();
+                                    slot.base_sha256 = server_sha;
                                     let fire = slot
                                         .last_notify_at
                                         .map(|t| t.elapsed() >= NOTIFY_COOLDOWN)
@@ -278,7 +300,26 @@ impl OfficeWatchRegistry {
                                     true
                                 }
                             };
-                            if cur.sync_url.is_some() {
+                            if cur.kind == "deliverable" {
+                                tel.enqueue("info", "office", format!("交付物已自动同步回工作台: {}", cur.filename), json!({ "deliverable_key": cur.rel_path }));
+                                if should_notify {
+                                    let _ = app_c
+                                        .notification()
+                                        .builder()
+                                        .title("交付物已自动同步回工作台")
+                                        .body(format!("《{}》（已启用 WPS 精修保护锁）", cur.filename))
+                                        .show();
+                                }
+                                let _ = app_c.emit_to("main", "sw-host:file-auto-synced", AutoSyncedPayload {
+                                    watch_id: cur.watch_id.clone(),
+                                    filename: cur.filename.clone(),
+                                    project: cur.project.clone(),
+                                    activity: cur.activity.clone(),
+                                    rel_path: cur.rel_path.clone(),
+                                    backup_path: None,
+                                    backup_reused: false,
+                                });
+                            } else if cur.sync_url.is_some() {
                                 let msg = if cur.kind == "people" {
                                     let linked = val.get("linked").and_then(|v| v.as_i64()).unwrap_or(0);
                                     let created = val.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -323,13 +364,31 @@ impl OfficeWatchRegistry {
                             }
                             return;
                         }
+                        Err(err) if err.is_conflict => {
+                            tel.enqueue("warn", "office", format!("检测到远端版本冲突，已中止回传: {}", err.message), json!({ "filename": cur.filename }));
+                            let _ = app_c
+                                .notification()
+                                .builder()
+                                .title("文档存在远端版本冲突（已暂停回传）")
+                                .body(format!("《{}》：{}", cur.filename, err.message))
+                                .show();
+                            let _ = app_c.emit_to("main", "sw-host:deliverable-conflict", DeliverableConflictPayload {
+                                watch_id: cur.watch_id.clone(),
+                                filename: cur.filename.clone(),
+                                project: cur.project.clone(),
+                                activity: cur.activity.clone(),
+                                rel_path: cur.rel_path.clone(),
+                                message: err.message,
+                            });
+                            return;
+                        }
                         Err(err) => {
-                            tel.enqueue("warn", "office", format!("自动同步失败，降级为手动提示: {err}"), json!({ "filename": cur.filename }));
+                            tel.enqueue("warn", "office", format!("自动同步失败，降级为手动提示: {}", err.message), json!({ "filename": cur.filename }));
                             let _ = app_c
                                 .notification()
                                 .builder()
                                 .title("文档自动同步已暂停")
-                                .body(format!("《{}》：{err}", cur.filename))
+                                .body(format!("《{}》：{}", cur.filename, err.message))
                                 .show();
                         }
                     }
@@ -373,13 +432,13 @@ pub fn spawn_edit_state_loop(app: AppHandle) {
     });
 }
 
-async fn upload_entry_bytes(
+pub async fn upload_entry_bytes(
     client: &reqwest::Client,
     base_url: &str,
     entry: &WatchEntry,
     bytes: &[u8],
     token: &str,
-) -> Result<Value, String> {
+) -> Result<Value, SyncUploadErr> {
     let (upload_url, form) = if let Some(ref custom_url) = entry.sync_url {
         let full = if custom_url.starts_with("http://") || custom_url.starts_with("https://") {
             custom_url.clone()
@@ -387,7 +446,11 @@ async fn upload_entry_bytes(
             format!("{}/{}", base_url.trim_end_matches('/'), custom_url.trim_start_matches('/'))
         };
         let part = Part::bytes(bytes.to_vec()).file_name(sanitize_filename(&entry.filename));
-        (full, Form::new().part("file", part))
+        let mut f = Form::new();
+        if entry.kind == "deliverable" && !entry.base_sha256.is_empty() {
+            f = f.text("expected_sha256", entry.base_sha256.clone());
+        }
+        (full, f.part("file", part))
     } else {
         let (sub, upload_name) = split_sub_and_name(&entry.rel_path, &entry.filename);
         let full = format!(
@@ -413,16 +476,18 @@ async fn upload_entry_bytes(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| format!("请求失败: {e}"))?;
+        .map_err(|e| SyncUploadErr {
+            is_conflict: false,
+            message: format!("请求失败: {e}"),
+        })?;
     let status = resp.status();
+    let code = status.as_u16();
     let val: Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {
-        let msg = val
-            .get("detail")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Err(msg);
+        return Err(SyncUploadErr {
+            is_conflict: crate::archive::is_sha256_conflict(code, &val),
+            message: crate::archive::extract_error_message(code, &val),
+        });
     }
     Ok(val)
 }

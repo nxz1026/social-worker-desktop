@@ -1,3 +1,4 @@
+mod archive;
 mod bridge;
 mod config;
 mod diagnostics;
@@ -526,6 +527,153 @@ async fn sw_open_file(
 }
 
 #[tauri::command]
+async fn sw_open_deliverable(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    registry: State<'_, OfficeWatchRegistry>,
+    logs: State<'_, Arc<LogBuffer>>,
+    tel: State<'_, Arc<TelemetryState>>,
+    unit_id: String,
+    project_id: String,
+    deliverable_key: String,
+    asset_id: String,
+    download_url: String,
+    sync_url: String,
+    filename: String,
+    expected_sha256: String,
+    token: String,
+) -> Result<OpenFileResult, String> {
+    let cfg = cfg_state.get();
+    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: None,
+            message: Some(err),
+        });
+    }
+    if !token.trim().is_empty() {
+        tel.set_token(token.clone());
+    }
+    let full_dl = if download_url.starts_with("http://") || download_url.starts_with("https://") {
+        download_url
+    } else if !download_url.trim().is_empty() {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), download_url.trim_start_matches('/'))
+    } else {
+        format!(
+            "{}/sw-api/api/v7/assets/{}/download",
+            cfg.base_url.trim_end_matches('/'),
+            encode_path_segment(&asset_id)
+        )
+    };
+    let resolved_sync_url = if sync_url.trim().is_empty() {
+        format!(
+            "{}/sw-api/api/v7/units/{}/deliverables/{}/wps-sync",
+            cfg.base_url.trim_end_matches('/'),
+            encode_path_segment(&unit_id),
+            encode_path_segment(&deliverable_key)
+        )
+    } else {
+        sync_url
+    };
+    tel.enqueue(
+        "info",
+        "office",
+        format!("准备打开 v7 交付物: {filename}"),
+        json!({ "unit_id": unit_id, "deliverable_key": deliverable_key, "asset_id": asset_id }),
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("初始化下载器失败: {e}"))?;
+    let mut req = client.get(&full_dl);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(OpenFileResult {
+                ok: false,
+                watch_id: None,
+                local_path: None,
+                message: Some(format!("下载交付物失败: {e}")),
+            });
+        }
+    };
+    if !resp.status().is_success() {
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: None,
+            message: Some(format!("下载交付物失败（HTTP {}）", resp.status().as_u16())),
+        });
+    }
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(OpenFileResult {
+                ok: false,
+                watch_id: None,
+                local_path: None,
+                message: Some(format!("读取交付物内容失败: {e}")),
+            });
+        }
+    };
+    let local_path = workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename);
+    if let Err(e) = fs::write(&local_path, &bytes) {
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: None,
+            message: Some(format!("写入本地缓存失败: {e}")),
+        });
+    }
+    let sha = sha256_hex(&bytes);
+    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
+        return Ok(OpenFileResult {
+            ok: false,
+            watch_id: None,
+            local_path: Some(local_path.to_string_lossy().to_string()),
+            message: Some(msg),
+        });
+    }
+    let base_sha = if !expected_sha256.trim().is_empty() {
+        expected_sha256.trim().to_string()
+    } else {
+        sha.clone()
+    };
+    let wid = sha256_hex(format!("dlv|{unit_id}|{deliverable_key}").as_bytes())[..16].to_string();
+    let entry = WatchEntry {
+        watch_id: wid.clone(),
+        local_path: local_path.clone(),
+        filename,
+        project: project_id,
+        activity: unit_id,
+        rel_path: deliverable_key,
+        last_sha256: sha,
+        base_sha256: base_sha,
+        last_notify_at: None,
+        registered_at: Instant::now(),
+        sync_url: Some(resolved_sync_url),
+        kind: "deliverable".to_string(),
+    };
+    let mut watch_id_out = None;
+    if let Err(e) = registry.register(app.clone(), entry, Arc::clone(&logs)) {
+        tel.enqueue("warn", "office", format!("注册交付物监听失败: {e}"), json!({}));
+    } else {
+        watch_id_out = Some(wid);
+    }
+    Ok(OpenFileResult {
+        ok: true,
+        watch_id: watch_id_out,
+        local_path: Some(local_path.to_string_lossy().to_string()),
+        message: None,
+    })
+}
+
+#[tauri::command]
 async fn sw_open_excel_sync(
     app: AppHandle,
     webview: Webview,
@@ -736,6 +884,166 @@ async fn sw_upload_local_file(
 }
 
 #[tauri::command]
+async fn sw_upload_to_inbox(
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
+    project_id: String,
+    unit_id: String,
+    local_paths: Vec<String>,
+    inbox_url: Option<String>,
+    auto_apply: Option<bool>,
+    token: String,
+) -> Result<Value, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    if local_paths.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "count": 0,
+            "uploadedFiles": [],
+            "failedFiles": [],
+            "message": "未提供待上传的本地文件"
+        }));
+    }
+    let mut form = Form::new().text(
+        "auto_apply",
+        if auto_apply.unwrap_or(true) { "true" } else { "false" },
+    );
+    let mut uploaded_files: Vec<String> = Vec::new();
+    let mut failed_files: Vec<Value> = Vec::new();
+    for raw_path in local_paths {
+        let p = Path::new(&raw_path);
+        if !p.is_file() {
+            failed_files.push(json!({ "path": raw_path, "reason": "本地文件不存在" }));
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        match fs::read(p) {
+            Ok(bytes) => {
+                form = form.part("files", Part::bytes(bytes).file_name(fname.clone()));
+                uploaded_files.push(fname);
+            }
+            Err(e) => {
+                failed_files.push(json!({ "path": raw_path, "reason": format!("读取失败: {e}") }));
+            }
+        }
+    }
+    if uploaded_files.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "count": 0,
+            "uploadedFiles": [],
+            "failedFiles": failed_files,
+            "message": "没有可上传的有效本地文件"
+        }));
+    }
+    let resolved_url = match inbox_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
+        Some(u) => format!("{}/{}", cfg.base_url.trim_end_matches('/'), u.trim_start_matches('/')),
+        None => format!(
+            "{}/sw-api/api/v7/units/{}/inbox",
+            cfg.base_url.trim_end_matches('/'),
+            encode_path_segment(&unit_id)
+        ),
+    };
+    let mut req = http
+        .0
+        .post(&resolved_url)
+        .timeout(Duration::from_secs(180))
+        .multipart(form);
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("投喂收件箱失败: {e}"))?;
+    let status = resp.status();
+    let code = status.as_u16();
+    let val: Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = archive::extract_error_message(code, &val);
+        return Ok(json!({
+            "ok": false,
+            "count": 0,
+            "projectId": project_id,
+            "unitId": unit_id,
+            "uploadedFiles": [],
+            "failedFiles": failed_files,
+            "data": val,
+            "message": msg
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "count": uploaded_files.len(),
+        "projectId": project_id,
+        "unitId": unit_id,
+        "uploadedFiles": uploaded_files,
+        "failedFiles": failed_files,
+        "data": val,
+        "message": null
+    }))
+}
+
+#[tauri::command]
+async fn sw_export_unit_to_local_dir(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
+    unit_id: String,
+    zip_url: Option<String>,
+    dest_dir: String,
+    token: String,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    let dir = resolve_local_dir_input(&app, &dest_dir)?;
+    let dir_str = dir.to_string_lossy().to_string();
+    if let Some(reason) = is_hard_blocked_path(&dir_str) {
+        return Err(reason);
+    }
+    let allowlist = effective_allowlist(&app, &cfg);
+    if !force.unwrap_or(false) && !is_path_in_allowlist(&dir_str, &allowlist) {
+        return Ok(json!({
+            "ok": false,
+            "needsAuth": true,
+            "suggestedDir": dir_str,
+            "targetDir": dir_str
+        }));
+    }
+    let resolved_url = match zip_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
+        Some(u) => format!("{}/{}", cfg.base_url.trim_end_matches('/'), u.trim_start_matches('/')),
+        None => format!(
+            "{}/sw-api/api/v7/units/{}/export-zip",
+            cfg.base_url.trim_end_matches('/'),
+            encode_path_segment(&unit_id)
+        ),
+    };
+    let mut req = http.0.get(&resolved_url).timeout(Duration::from_secs(180));
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("下载归档包失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载归档包失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取归档包失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let extracted = archive::extract_zip_safely(&bytes, &dir)?;
+    Ok(json!({
+        "ok": true,
+        "dir": dir_str,
+        "extractedFiles": extracted
+    }))
+}
+
+#[tauri::command]
 async fn sw_sync_modified_file(
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
@@ -755,6 +1063,30 @@ async fn sw_sync_modified_file(
         .get(&watch_id)
         .ok_or_else(|| "未找到该文件的本地编辑记录".to_string())?;
     let bytes = fs::read(&entry.local_path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+    if entry.sync_url.is_some() {
+        return match office::upload_entry_bytes(&http.0, &cfg.base_url, &entry, &bytes, &token).await {
+            Ok(val) => {
+                let next_sha = val
+                    .pointer("/asset/sha256")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| sha256_hex(&bytes));
+                registry.update_hash(&watch_id, next_sha);
+                tel.enqueue("info", "office", format!("已同步本地修改回工作台: {}", entry.filename), json!({}));
+                Ok(SyncResult {
+                    ok: true,
+                    path: val.pointer("/asset/id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    backup_path: None,
+                    message: None,
+                })
+            }
+            Err(err) => {
+                let level = if err.is_conflict { "warn" } else { "error" };
+                tel.enqueue(level, "office", format!("同步上传失败: {}", err.message), json!({ "filename": entry.filename, "conflict": err.is_conflict }));
+                Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(err.message) })
+            }
+        };
+    }
     let (sub, upload_name) = split_sub_and_name(&entry.rel_path, &entry.filename);
 
     let upload_url = format!(
@@ -1322,10 +1654,13 @@ pub fn run() {
             sw_open_settings,
             sw_navigate_main,
             sw_open_file,
+            sw_open_deliverable,
             sw_open_excel_sync,
             sw_open_print_pdf,
             sw_get_active_edits,
             sw_upload_local_file,
+            sw_upload_to_inbox,
+            sw_export_unit_to_local_dir,
             sw_take_pending_files,
             sw_peek_pending_files,
             sw_clear_pending_files,
