@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub auto_upload_logs: bool,
     #[serde(default)]
     pub tray_close_hint_shown: bool,
+    #[serde(default = "default_true")]
+    pub show_pet: bool,
     #[serde(default)]
     pub authorized_dirs: Vec<String>,
 }
@@ -43,6 +45,7 @@ impl Default for AppConfig {
             client_id: default_client_id(),
             auto_upload_logs: true,
             tray_close_hint_shown: false,
+            show_pet: true,
             authorized_dirs: Vec::new(),
         }
     }

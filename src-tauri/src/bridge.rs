@@ -169,6 +169,17 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     checkUpdate: function () {{
       return invoke('sw_check_update');
     }},
+    setPetState: function (state, message) {{
+      return invoke('sw_pet_set_state', {{
+        state: String(state || 'idle'),
+        message: message ? String(message) : ''
+      }});
+    }},
+    setPetVisible: function (visible) {{
+      return invoke('sw_pet_set_visible', {{
+        visible: Boolean(visible)
+      }});
+    }},
     openDevTools: function () {{
       return invoke('sw_open_devtools');
     }},

@@ -1252,15 +1252,89 @@ fn sw_export_diagnostics(
     })
 }
 
+#[tauri::command]
+fn sw_pet_start_drag(window: tauri::Window) -> Result<(), String> {
+    if window.label() != "pet" {
+        return Err("仅桌宠窗口支持拖拽".to_string());
+    }
+    window
+        .start_dragging()
+        .map_err(|e| format!("启动拖拽失败: {e}"))
+}
+
+#[tauri::command]
+fn sw_pet_open_main(app: AppHandle, hash: Option<String>) -> Result<OkResult, String> {
+    show_main_and_hash(&app, hash.as_deref().or(Some("#/dashboard")));
+    Ok(OkResult { ok: true })
+}
+
+#[tauri::command]
+fn sw_pet_set_state(app: AppHandle, state: String, message: Option<String>) -> Result<OkResult, String> {
+    let valid = matches!(state.as_str(), "idle" | "thinking" | "celebrate" | "rescue" | "scold");
+    let st = if valid { state } else { "idle".to_string() };
+    let msg = message.unwrap_or_default();
+    let _ = app.emit_to("pet", "sw-host:pet-state", json!({ "state": st, "message": msg }));
+    Ok(OkResult { ok: true })
+}
+
+#[tauri::command]
+fn sw_pet_set_visible(
+    app: AppHandle,
+    cfg_state: State<'_, ConfigState>,
+    visible: bool,
+) -> Result<OkResult, String> {
+    let mut cfg = cfg_state.get();
+    cfg.show_pet = visible;
+    let _ = cfg_state.save(cfg);
+    if visible {
+        let _ = ensure_pet_window(&app);
+        if let Some(win) = app.get_webview_window("pet") {
+            let _ = win.show();
+        }
+    } else if let Some(win) = app.get_webview_window("pet") {
+        let _ = win.hide();
+    }
+    Ok(OkResult { ok: true })
+}
+
+fn ensure_pet_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(win) = app.get_webview_window("pet") {
+        let _ = win.show();
+        return Ok(());
+    }
+    let mut builder = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()))
+        .title("社工桌宠")
+        .inner_size(240.0, 175.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false);
+
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let size = mon.size();
+        let scale = mon.scale_factor();
+        let lw = size.width as f64 / scale;
+        let lh = size.height as f64 / scale;
+        let x = (lw - 268.0).max(20.0);
+        let y = (lh - 240.0).max(20.0);
+        builder = builder.position(x, y);
+    }
+    let _ = builder.build()?;
+    Ok(())
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_dash = MenuItem::with_id(app, "open_dash", "打开今日工作台", true, None::<&str>)?;
     let open_cp = MenuItem::with_id(app, "open_cp", "打开 AI 助手", true, None::<&str>)?;
+    let toggle_pet = MenuItem::with_id(app, "toggle_pet", "显示 / 隐藏桌宠", true, None::<&str>)?;
     let open_latest = MenuItem::with_id(app, "open_latest", "打开最新提醒", true, None::<&str>)?;
     let open_cfg = MenuItem::with_id(app, "open_cfg", "服务器与同步设置", true, None::<&str>)?;
     let check_upd = MenuItem::with_id(app, "check_upd", "检查更新", true, None::<&str>)?;
     let export_log = MenuItem::with_id(app, "export_log", "导出诊断日志", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &open_latest, &open_cfg, &check_upd, &export_log, &quit])?;
+    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &toggle_pet, &open_latest, &open_cfg, &check_upd, &export_log, &quit])?;
 
     let mut builder = TrayIconBuilder::new().menu(&menu).tooltip("社工工作台");
     if let Some(icon) = app.default_window_icon() {
@@ -1275,6 +1349,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = win.unminimize();
                     let _ = win.set_focus();
                     let _ = win.eval("try { if (typeof window.SW_OPEN_COPILOT === 'function') window.SW_OPEN_COPILOT(); else location.hash = '#/copilot'; } catch (e) {}");
+                }
+            }
+            "toggle_pet" => {
+                let cfg_state = app.state::<ConfigState>();
+                let mut cfg = cfg_state.get();
+                let next = !cfg.show_pet;
+                cfg.show_pet = next;
+                let _ = cfg_state.save(cfg);
+                if next {
+                    let _ = ensure_pet_window(app);
+                } else if let Some(win) = app.get_webview_window("pet") {
+                    let _ = win.hide();
                 }
             }
             "open_latest" => {
@@ -1413,6 +1499,9 @@ pub fn run() {
                 .build()?;
 
             let _ = setup_tray(app.handle());
+            if init_cfg.show_pet {
+                let _ = ensure_pet_window(app.handle());
+            }
             telemetry::spawn_telemetry_loops(app.handle().clone());
             office::spawn_edit_state_loop(app.handle().clone());
 
@@ -1471,6 +1560,10 @@ pub fn run() {
             sw_authorize_local_dir,
             sw_reveal_in_explorer,
             sw_export_diagnostics,
+            sw_pet_start_drag,
+            sw_pet_set_visible,
+            sw_pet_set_state,
+            sw_pet_open_main,
         ])
         .run(tauri::generate_context!())
         .expect("启动社工工作台桌面客户端失败");

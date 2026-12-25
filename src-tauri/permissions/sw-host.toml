@@ -26,5 +26,9 @@ commands.allow = [
   "sw_save_file_to_local",
   "sw_authorize_local_dir",
   "sw_reveal_in_explorer",
-  "sw_export_diagnostics"
+  "sw_export_diagnostics",
+  "sw_pet_start_drag",
+  "sw_pet_set_visible",
+  "sw_pet_set_state",
+  "sw_pet_open_main"
 ]

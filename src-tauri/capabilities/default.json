@@ -3,7 +3,7 @@
   "identifier": "default",
   "description": "Default capabilities for social-worker-desktop (main and settings windows)",
   "local": true,
-  "windows": ["main", "settings"],
+  "windows": ["main", "settings", "pet"],
   "remote": {
     "urls": [
       "https://shegong.me",
