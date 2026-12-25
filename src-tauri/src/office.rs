@@ -1,7 +1,7 @@
 use crate::config::ConfigState;
 use crate::diagnostics::LogBuffer;
 use crate::telemetry::TelemetryState;
-use crate::{encode_path_segment, HttpClientState};
+use crate::HttpClientState;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
@@ -31,8 +31,7 @@ pub struct WatchEntry {
     pub base_sha256: String,
     pub last_notify_at: Option<Instant>,
     pub registered_at: Instant,
-    pub sync_url: Option<String>,
-    pub kind: String, // "file" | "deliverable" | "satisfaction" | "people"
+    pub sync_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -84,16 +83,6 @@ struct AutoSyncedPayload {
     rel_path: String,
     backup_path: Option<String>,
     backup_reused: bool,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExcelSyncedPayload {
-    filename: String,
-    project: String,
-    activity: String,
-    kind: String,
-    message: String,
 }
 
 pub struct OfficeWatchRegistry {
@@ -191,7 +180,6 @@ impl OfficeWatchRegistry {
         let guard = self.entries.lock().unwrap();
         guard
             .values()
-            .filter(|e| e.kind == "file" || e.kind == "deliverable")
             .map(|e| ActiveEdit {
                 watch_id: e.watch_id.clone(),
                 project: e.project.clone(),
@@ -286,8 +274,8 @@ impl OfficeWatchRegistry {
                 let tel = app_c.state::<Arc<TelemetryState>>().inner().clone();
                 let tok = tel.token();
 
-                // 若开启静默自动回传且持有有效会话 token，直接自动同步回工作台（带 expected_sha256 防冲突）
-                if (cfg.auto_sync_silent || cur.sync_url.is_some()) && !tok.is_empty() {
+                // 持有有效会话 token 时自动同步回工作台 v7 wps-sync（带 expected_sha256 防冲突）
+                if !tok.is_empty() {
                     let http = app_c.state::<HttpClientState>().0.clone();
                     let res = upload_entry_bytes(&http, &cfg.base_url, &cur, &bytes, &tok).await;
                     match res {
@@ -314,68 +302,24 @@ impl OfficeWatchRegistry {
                                     true
                                 }
                             };
-                            if cur.kind == "deliverable" {
-                                tel.enqueue("info", "office", format!("交付物已自动同步回工作台: {}", cur.filename), json!({ "deliverable_key": cur.rel_path }));
-                                if should_notify {
-                                    let _ = app_c
-                                        .notification()
-                                        .builder()
-                                        .title("交付物已自动同步回工作台")
-                                        .body(format!("《{}》（已启用 WPS 精修保护锁）", cur.filename))
-                                        .show();
-                                }
-                                let _ = app_c.emit_to("main", "sw-host:file-auto-synced", AutoSyncedPayload {
-                                    watch_id: cur.watch_id.clone(),
-                                    filename: cur.filename.clone(),
-                                    project: cur.project.clone(),
-                                    activity: cur.activity.clone(),
-                                    rel_path: cur.rel_path.clone(),
-                                    backup_path: None,
-                                    backup_reused: false,
-                                });
-                            } else if cur.sync_url.is_some() {
-                                let msg = if cur.kind == "people" {
-                                    let linked = val.get("linked").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    let created = val.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    format!("名单已自动回传：关联 {linked} 人，新建 {created} 人")
-                                } else {
-                                    let cnt = val.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    format!("满意度评分已自动回传：共 {cnt} 条")
-                                };
-                                tel.enqueue("info", "excel_sync", msg.clone(), json!({ "filename": cur.filename }));
-                                if should_notify {
-                                    let _ = app_c.notification().builder().title("表格已自动同步").body(&msg).show();
-                                }
-                                let _ = app_c.emit_to("main", "sw-host:excel-synced", ExcelSyncedPayload {
-                                    filename: cur.filename.clone(),
-                                    project: cur.project.clone(),
-                                    activity: cur.activity.clone(),
-                                    kind: cur.kind.clone(),
-                                    message: msg,
-                                });
-                            } else {
-                                let backup_path = val.get("backup_path").and_then(|v| v.as_str()).map(|s| s.to_string());
-                                let backup_reused = val.get("backup_reused").and_then(|v| v.as_bool()).unwrap_or(false);
-                                tel.enqueue("info", "office", format!("自动静默同步完成: {}", cur.filename), json!({ "backup_reused": backup_reused }));
-                                if should_notify {
-                                    let hint = if backup_reused { "沿用本轮编辑前快照" } else { "旧版已备份" };
-                                    let _ = app_c
-                                        .notification()
-                                        .builder()
-                                        .title("文档已自动同步回工作台")
-                                        .body(format!("《{}》（{hint}）", cur.filename))
-                                        .show();
-                                }
-                                let _ = app_c.emit_to("main", "sw-host:file-auto-synced", AutoSyncedPayload {
-                                    watch_id: cur.watch_id.clone(),
-                                    filename: cur.filename.clone(),
-                                    project: cur.project.clone(),
-                                    activity: cur.activity.clone(),
-                                    rel_path: cur.rel_path.clone(),
-                                    backup_path,
-                                    backup_reused,
-                                });
+                            tel.enqueue("info", "office", format!("交付物已自动同步回工作台: {}", cur.filename), json!({ "deliverable_key": cur.rel_path }));
+                            if should_notify {
+                                let _ = app_c
+                                    .notification()
+                                    .builder()
+                                    .title("交付物已自动同步回工作台")
+                                    .body(format!("《{}》（已启用 WPS 精修保护锁）", cur.filename))
+                                    .show();
                             }
+                            let _ = app_c.emit_to("main", "sw-host:file-auto-synced", AutoSyncedPayload {
+                                watch_id: cur.watch_id.clone(),
+                                filename: cur.filename.clone(),
+                                project: cur.project.clone(),
+                                activity: cur.activity.clone(),
+                                rel_path: cur.rel_path.clone(),
+                                backup_path: None,
+                                backup_reused: false,
+                            });
                             return;
                         }
                         Err(err) if err.is_conflict => {
@@ -453,35 +397,17 @@ pub async fn upload_entry_bytes(
     bytes: &[u8],
     token: &str,
 ) -> Result<Value, SyncUploadErr> {
-    let (upload_url, form) = if let Some(ref custom_url) = entry.sync_url {
-        let full = if custom_url.starts_with("http://") || custom_url.starts_with("https://") {
-            custom_url.clone()
-        } else {
-            format!("{}/{}", base_url.trim_end_matches('/'), custom_url.trim_start_matches('/'))
-        };
-        let part = Part::bytes(bytes.to_vec()).file_name(sanitize_filename(&entry.filename));
-        let mut f = Form::new();
-        if entry.kind == "deliverable" && !entry.base_sha256.is_empty() {
-            f = f.text("expected_sha256", entry.base_sha256.clone());
-        }
-        (full, f.part("file", part))
+    let upload_url = if entry.sync_url.starts_with("http://") || entry.sync_url.starts_with("https://") {
+        entry.sync_url.clone()
     } else {
-        let (sub, upload_name) = split_sub_and_name(&entry.rel_path, &entry.filename);
-        let full = format!(
-            "{}/sw-api/api/projects/{}/activities/{}/upload",
-            base_url.trim_end_matches('/'),
-            encode_path_segment(&entry.project),
-            encode_path_segment(&entry.activity),
-        );
-        let part = Part::bytes(bytes.to_vec()).file_name(upload_name);
-        let mut f = Form::new()
-            .text("sub", sub)
-            .text("overwrite", "true");
-        if !entry.base_sha256.is_empty() {
-            f = f.text("expected_sha256", entry.base_sha256.clone());
-        }
-        (full, f.part("file", part))
+        format!("{}/{}", base_url.trim_end_matches('/'), entry.sync_url.trim_start_matches('/'))
     };
+    let part = Part::bytes(bytes.to_vec()).file_name(sanitize_filename(&entry.filename));
+    let mut form = Form::new();
+    if !entry.base_sha256.is_empty() {
+        form = form.text("expected_sha256", entry.base_sha256.clone());
+    }
+    form = form.part("file", part);
 
     if let Err(msg) = crate::config::verify_url_origin(&upload_url, base_url) {
         return Err(SyncUploadErr {
@@ -548,15 +474,4 @@ pub fn workspace_file_path(app: &AppHandle, project: &str, activity: &str, rel_p
         .join(short_hash);
     let _ = fs::create_dir_all(&dir);
     dir.join(sanitize_filename(filename))
-}
-
-pub fn split_sub_and_name(rel_path: &str, fallback_filename: &str) -> (String, String) {
-    let norm = rel_path.replace('\\', "/").trim_start_matches('/').to_string();
-    if let Some((parent, name)) = norm.rsplit_once('/') {
-        (parent.to_string(), sanitize_filename(name))
-    } else if !norm.is_empty() {
-        (String::new(), sanitize_filename(&norm))
-    } else {
-        (String::new(), sanitize_filename(fallback_filename))
-    }
 }

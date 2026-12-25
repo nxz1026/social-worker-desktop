@@ -76,18 +76,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
   window.SW_HOST = {{
     platform: 'windows',
     version: HOST_VERSION,
-    openFile: function (opts) {{
-      var o = opts || {{}};
-      return invoke('sw_open_file', {{
-        url: String(o.url || ''),
-        filename: String(o.filename || ''),
-        project: String(o.project || ''),
-        activity: String(o.activity || ''),
-        relPath: String(o.relPath || ''),
-        watchForSync: o.watchForSync !== false,
-        token: readToken()
-      }});
-    }},
     openDeliverable: function (opts) {{
       var o = opts || {{}};
       return invoke('sw_open_deliverable', {{
@@ -123,18 +111,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         force: Boolean(o.force)
       }});
     }},
-    openExcelSync: function (opts) {{
-      var o = opts || {{}};
-      return invoke('sw_open_excel_sync', {{
-        downloadUrl: String(o.downloadUrl || ''),
-        importUrl: String(o.importUrl || ''),
-        filename: String(o.filename || 'sheet.xlsx'),
-        project: String(o.project || ''),
-        activity: String(o.activity || ''),
-        kind: String(o.kind || 'satisfaction'),
-        token: readToken()
-      }});
-    }},
     openPrintPdf: function (opts) {{
       var o = opts || {{}};
       return invoke('sw_open_print_pdf', {{
@@ -145,16 +121,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     }},
     getActiveEdits: function () {{
       return invoke('sw_get_active_edits');
-    }},
-    uploadLocalFile: function (opts) {{
-      var o = opts || {{}};
-      return invoke('sw_upload_local_file', {{
-        project: String(o.project || ''),
-        activity: String(o.activity || ''),
-        localPath: String(o.localPath || ''),
-        sub: o.sub !== undefined ? String(o.sub) : null,
-        token: readToken()
-      }});
     }},
     takePendingFiles: function () {{
       return invoke('sw_take_pending_files');
@@ -244,7 +210,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         'sw-host:file-modified',
         'sw-host:file-auto-synced',
         'sw-host:deliverable-conflict',
-        'sw-host:excel-synced',
         'sw-host:edit-state',
         'sw-host:external-files',
         'sw-host:desktop-event'

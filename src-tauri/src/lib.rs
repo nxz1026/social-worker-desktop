@@ -10,7 +10,7 @@ use config::{
     origin_of, validate_base_url, verify_url_origin, AppConfig, ConfigState,
 };
 use diagnostics::{export_diagnostics_file, LogBuffer};
-use office::{sha256_hex, split_sub_and_name, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
+use office::{sha256_hex, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -435,126 +435,6 @@ fn open_local_file_with_fallback(
 }
 
 #[tauri::command]
-async fn sw_open_file(
-    app: AppHandle,
-    webview: Webview,
-    cfg_state: State<'_, ConfigState>,
-    http: State<'_, HttpClientState>,
-    registry: State<'_, OfficeWatchRegistry>,
-    logs: State<'_, Arc<LogBuffer>>,
-    tel: State<'_, Arc<TelemetryState>>,
-    url: String,
-    filename: String,
-    project: String,
-    activity: String,
-    rel_path: String,
-    watch_for_sync: bool,
-    token: String,
-) -> Result<OpenFileResult, String> {
-    let cfg = cfg_state.get();
-    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
-        let caller = webview.url().map(|u| u.to_string()).unwrap_or_default();
-        tel.enqueue(
-            "error",
-            "office",
-            format!("sw_open_file 来源校验拒绝: caller={caller}"),
-            json!({ "expected": cfg.base_url }),
-        );
-        return Ok(OpenFileResult {
-            ok: false,
-            watch_id: None,
-            local_path: None,
-            message: Some(err),
-        });
-    }
-
-    if !token.trim().is_empty() {
-        tel.set_token(token.clone());
-    }
-    let full_url = if url.starts_with("http://") || url.starts_with("https://") {
-        url
-    } else {
-        format!("{}/{}", cfg.base_url.trim_end_matches('/'), url.trim_start_matches('/'))
-    };
-    if let Err(err) = verify_url_origin(&full_url, &cfg.base_url) {
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
-    }
-    tel.enqueue("info", "office", format!("准备打开本地文档: {filename}"), json!({ "project": project, "activity": activity }));
-
-    let mut req = http.0.get(&full_url).timeout(Duration::from_secs(90));
-    if !token.trim().is_empty() {
-        req = req.header("x-token", token.trim());
-    }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            tel.enqueue("error", "office", format!("下载请求失败: {e}"), json!({ "filename": filename }));
-            return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("下载文件失败: {e}")) });
-        }
-    };
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        tel.enqueue("error", "office", format!("下载返回非 2xx 状态: {code}"), json!({ "status": code, "filename": filename }));
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("下载失败（状态码 {code}）")) });
-    }
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            tel.enqueue("error", "office", format!("读取下载内容失败: {e}"), json!({}));
-            return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("读取文件内容失败: {e}")) });
-        }
-    };
-    let local_path = workspace_file_path(&app, &project, &activity, &rel_path, &filename);
-    if let Err(e) = fs::write(&local_path, &bytes) {
-        tel.enqueue("error", "office", format!("写入本地缓存失败: {e}"), json!({}));
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("保存本地临时文件失败: {e}")) });
-    }
-    let sha = sha256_hex(&bytes);
-    tel.enqueue("info", "office", format!("文件已缓存: {filename} ({} bytes)", bytes.len()), json!({}));
-
-    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
-        tel.enqueue("error", "office", msg.clone(), json!({ "filename": filename }));
-        return Ok(OpenFileResult {
-            ok: false,
-            watch_id: None,
-            local_path: Some(local_path.to_string_lossy().to_string()),
-            message: Some(msg),
-        });
-    }
-
-    let mut watch_id_out = None;
-    if watch_for_sync && !project.trim().is_empty() && !activity.trim().is_empty() && !rel_path.trim().is_empty() {
-        let wid = sha256_hex(format!("{project}|{activity}|{rel_path}").as_bytes())[..16].to_string();
-        let entry = WatchEntry {
-            watch_id: wid.clone(),
-            local_path: local_path.clone(),
-            filename: filename.clone(),
-            project,
-            activity,
-            rel_path,
-            last_sha256: sha.clone(),
-            base_sha256: sha,
-            last_notify_at: None,
-            registered_at: Instant::now(),
-            sync_url: None,
-            kind: "file".to_string(),
-        };
-        if let Err(e) = registry.register(app.clone(), entry, Arc::clone(&logs)) {
-            tel.enqueue("warn", "office", format!("注册文件修改监听失败: {e}"), json!({}));
-        } else {
-            watch_id_out = Some(wid);
-        }
-    }
-
-    Ok(OpenFileResult {
-        ok: true,
-        watch_id: watch_id_out,
-        local_path: Some(local_path.to_string_lossy().to_string()),
-        message: None,
-    })
-}
-
-#[tauri::command]
 async fn sw_open_deliverable(
     app: AppHandle,
     webview: Webview,
@@ -689,8 +569,7 @@ async fn sw_open_deliverable(
         base_sha256: base_sha,
         last_notify_at: None,
         registered_at: Instant::now(),
-        sync_url: Some(resolved_sync_url),
-        kind: "deliverable".to_string(),
+        sync_url: resolved_sync_url,
     };
     let mut watch_id_out = None;
     if let Err(e) = registry.register(app.clone(), entry, Arc::clone(&logs)) {
@@ -701,85 +580,6 @@ async fn sw_open_deliverable(
     Ok(OpenFileResult {
         ok: true,
         watch_id: watch_id_out,
-        local_path: Some(local_path.to_string_lossy().to_string()),
-        message: None,
-    })
-}
-
-#[tauri::command]
-async fn sw_open_excel_sync(
-    app: AppHandle,
-    webview: Webview,
-    cfg_state: State<'_, ConfigState>,
-    http: State<'_, HttpClientState>,
-    registry: State<'_, OfficeWatchRegistry>,
-    logs: State<'_, Arc<LogBuffer>>,
-    tel: State<'_, Arc<TelemetryState>>,
-    download_url: String,
-    import_url: String,
-    filename: String,
-    project: String,
-    activity: String,
-    kind: String,
-    token: String,
-) -> Result<OpenFileResult, String> {
-    let cfg = cfg_state.get();
-    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
-    }
-    if !token.trim().is_empty() {
-        tel.set_token(token.clone());
-    }
-    let full_dl = if download_url.starts_with("http://") || download_url.starts_with("https://") {
-        download_url
-    } else {
-        format!("{}/{}", cfg.base_url.trim_end_matches('/'), download_url.trim_start_matches('/'))
-    };
-    let full_import = if import_url.starts_with("http://") || import_url.starts_with("https://") {
-        import_url.clone()
-    } else {
-        format!("{}/{}", cfg.base_url.trim_end_matches('/'), import_url.trim_start_matches('/'))
-    };
-    if let Err(err) = verify_url_origin(&full_dl, &cfg.base_url) {
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
-    }
-    if let Err(err) = verify_url_origin(&full_import, &cfg.base_url) {
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(err) });
-    }
-    let mut req = http.0.get(&full_dl).timeout(Duration::from_secs(60));
-    if !token.trim().is_empty() {
-        req = req.header("x-token", token.trim());
-    }
-    let resp = req.send().await.map_err(|e| format!("下载表格失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(format!("下载表格失败（HTTP {}）", resp.status().as_u16())) });
-    }
-    let bytes = resp.bytes().await.map_err(|e| format!("读取表格失败: {e}"))?;
-    let local_path = workspace_file_path(&app, &project, &activity, &format!("excel-{kind}"), &filename);
-    fs::write(&local_path, &bytes).map_err(|e| format!("写入本地表格失败: {e}"))?;
-    let sha = sha256_hex(&bytes);
-    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
-        return Ok(OpenFileResult { ok: false, watch_id: None, local_path: None, message: Some(msg) });
-    }
-    let wid = sha256_hex(format!("excel|{project}|{activity}|{kind}").as_bytes())[..16].to_string();
-    let entry = WatchEntry {
-        watch_id: wid.clone(),
-        local_path: local_path.clone(),
-        filename,
-        project,
-        activity,
-        rel_path: format!("excel-{kind}"),
-        last_sha256: sha.clone(),
-        base_sha256: sha,
-        last_notify_at: None,
-        registered_at: Instant::now(),
-        sync_url: Some(import_url),
-        kind,
-    };
-    let _ = registry.register(app.clone(), entry, Arc::clone(&logs));
-    Ok(OpenFileResult {
-        ok: true,
-        watch_id: Some(wid),
         local_path: Some(local_path.to_string_lossy().to_string()),
         message: None,
     })
@@ -872,61 +672,6 @@ fn sw_clear_pending_files(
     verify_caller_origin(&webview, &cfg_state.get().base_url)?;
     pending.0.lock().unwrap().clear();
     Ok(OkResult { ok: true })
-}
-
-#[tauri::command]
-async fn sw_upload_local_file(
-    app: AppHandle,
-    webview: Webview,
-    cfg_state: State<'_, ConfigState>,
-    approved: State<'_, ApprovedPathsState>,
-    http: State<'_, HttpClientState>,
-    project: String,
-    activity: String,
-    local_path: String,
-    sub: Option<String>,
-    token: String,
-) -> Result<SyncResult, String> {
-    let cfg = cfg_state.get();
-    verify_caller_origin(&webview, &cfg.base_url)?;
-    if let Err(reason) = verify_readable_local_path(&app, &cfg, &approved, &local_path) {
-        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(reason) });
-    }
-    let path = std::path::Path::new(&local_path);
-    if !path.is_file() {
-        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some("本地文件不存在".to_string()) });
-    }
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-    let target_sub = sub.unwrap_or_default().trim().to_string();
-    let bytes = fs::read(path).map_err(|e| format!("读取本地文件失败: {e}"))?;
-    let upload_url = format!(
-        "{}/sw-api/api/projects/{}/activities/{}/upload",
-        cfg.base_url.trim_end_matches('/'),
-        encode_path_segment(&project),
-        encode_path_segment(&activity),
-    );
-    let mut form = Form::new().text("sub", target_sub.clone());
-    if target_sub.is_empty() {
-        form = form.text("auto_classify", "true");
-    }
-    form = form.part("file", Part::bytes(bytes).file_name(fname));
-    let mut req = http.0.post(&upload_url).timeout(Duration::from_secs(120)).multipart(form);
-    if !token.trim().is_empty() {
-        req = req.header("x-token", token.trim());
-    }
-    let resp = req.send().await.map_err(|e| format!("上传失败: {e}"))?;
-    let status = resp.status();
-    let val: Value = resp.json().await.unwrap_or_default();
-    if !status.is_success() {
-        let msg = val.get("detail").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(msg) });
-    }
-    Ok(SyncResult {
-        ok: true,
-        path: val.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        backup_path: None,
-        message: None,
-    })
 }
 
 #[tauri::command]
@@ -1118,70 +863,28 @@ async fn sw_sync_modified_file(
         .get(&watch_id)
         .ok_or_else(|| "未找到该文件的本地编辑记录".to_string())?;
     let bytes = fs::read(&entry.local_path).map_err(|e| format!("读取本地文件失败: {e}"))?;
-    if entry.sync_url.is_some() {
-        return match office::upload_entry_bytes(&http.0, &cfg.base_url, &entry, &bytes, &token).await {
-            Ok(val) => {
-                let next_sha = val
-                    .pointer("/asset/sha256")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| sha256_hex(&bytes));
-                registry.update_hash(&watch_id, next_sha);
-                tel.enqueue("info", "office", format!("已同步本地修改回工作台: {}", entry.filename), json!({}));
-                Ok(SyncResult {
-                    ok: true,
-                    path: val.pointer("/asset/id").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    backup_path: None,
-                    message: None,
-                })
-            }
-            Err(err) => {
-                let level = if err.is_conflict { "warn" } else { "error" };
-                tel.enqueue(level, "office", format!("同步上传失败: {}", err.message), json!({ "filename": entry.filename, "conflict": err.is_conflict }));
-                Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(err.message) })
-            }
-        };
+    match office::upload_entry_bytes(&http.0, &cfg.base_url, &entry, &bytes, &token).await {
+        Ok(val) => {
+            let next_sha = val
+                .pointer("/asset/sha256")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| sha256_hex(&bytes));
+            registry.update_hash(&watch_id, next_sha);
+            tel.enqueue("info", "office", format!("已同步本地修改回工作台: {}", entry.filename), json!({}));
+            Ok(SyncResult {
+                ok: true,
+                path: val.pointer("/asset/id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                backup_path: None,
+                message: None,
+            })
+        }
+        Err(err) => {
+            let level = if err.is_conflict { "warn" } else { "error" };
+            tel.enqueue(level, "office", format!("同步上传失败: {}", err.message), json!({ "filename": entry.filename, "conflict": err.is_conflict }));
+            Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(err.message) })
+        }
     }
-    let (sub, upload_name) = split_sub_and_name(&entry.rel_path, &entry.filename);
-
-    let upload_url = format!(
-        "{}/sw-api/api/projects/{}/activities/{}/upload",
-        cfg.base_url.trim_end_matches('/'),
-        encode_path_segment(&entry.project),
-        encode_path_segment(&entry.activity),
-    );
-
-    let part = Part::bytes(bytes.clone()).file_name(upload_name);
-    let form = Form::new()
-        .text("sub", sub)
-        .text("overwrite", "true")
-        .part("file", part);
-
-    let mut req = http.0.post(&upload_url).timeout(Duration::from_secs(120)).multipart(form);
-    if !token.trim().is_empty() {
-        req = req.header("x-token", token.trim());
-    }
-    let resp = req.send().await.map_err(|e| format!("同步上传失败: {e}"))?;
-    let status = resp.status();
-    let val: Value = resp.json().await.unwrap_or_default();
-    if !status.is_success() {
-        let msg = val
-            .get("detail")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("同步失败（状态码 {}）", status.as_u16()));
-        tel.enqueue("error", "office", format!("同步上传失败: {msg}"), json!({ "filename": entry.filename }));
-        return Ok(SyncResult { ok: false, path: None, backup_path: None, message: Some(msg) });
-    }
-
-    registry.update_hash(&watch_id, sha256_hex(&bytes));
-    tel.enqueue("info", "office", format!("已同步本地修改回工作台: {}", entry.filename), json!({}));
-    Ok(SyncResult {
-        ok: true,
-        path: val.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        backup_path: val.get("backup_path").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        message: None,
-    })
 }
 
 #[tauri::command]
@@ -1752,12 +1455,9 @@ pub fn run() {
             sw_set_server_config,
             sw_open_settings,
             sw_navigate_main,
-            sw_open_file,
             sw_open_deliverable,
-            sw_open_excel_sync,
             sw_open_print_pdf,
             sw_get_active_edits,
-            sw_upload_local_file,
             sw_upload_to_inbox,
             sw_export_unit_to_local_dir,
             sw_take_pending_files,
