@@ -170,6 +170,36 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     }},
     openDevTools: function () {{
       return invoke('sw_open_devtools');
+    }},
+    capabilities: ['local_fs', 'wps_sync', 'feishu_events'],
+    listLocalDir: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_list_local_dir', {{
+        dirPath: String(o.dirPath || ''),
+        force: Boolean(o.force)
+      }});
+    }},
+    saveFileToLocal: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_save_file_to_local', {{
+        downloadUrl: String(o.downloadUrl || ''),
+        destDir: String(o.destDir || 'desktop'),
+        filename: String(o.filename || 'file'),
+        token: readToken(),
+        force: Boolean(o.force)
+      }});
+    }},
+    authorizeLocalDir: function (dirPath) {{
+      return invoke('sw_authorize_local_dir', {{
+        dirPath: String(dirPath || '')
+      }});
+    }},
+    revealInExplorer: function (opts) {{
+      var o = opts || {{}};
+      return invoke('sw_reveal_in_explorer', {{
+        path: String(o.path || ''),
+        openFile: Boolean(o.openFile)
+      }});
     }}
   }};
 

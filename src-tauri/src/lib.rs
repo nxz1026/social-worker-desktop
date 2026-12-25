@@ -4,13 +4,17 @@ mod diagnostics;
 mod office;
 mod telemetry;
 
-use config::{origin_of, validate_base_url, AppConfig, ConfigState};
+use config::{
+    effective_allowlist, is_hard_blocked_path, is_path_in_allowlist, normalize_dir_key,
+    origin_of, validate_base_url, AppConfig, ConfigState,
+};
 use diagnostics::{export_diagnostics_file, LogBuffer};
 use office::{sha256_hex, split_sub_and_name, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
@@ -847,6 +851,262 @@ async fn sw_pick_files(
     Ok(PickFilesResult { ok: true, files })
 }
 
+/// 将 "desktop" / "downloads" / 空串解析为系统对应目录，其余返回规范路径。
+fn resolve_local_dir_input(app: &AppHandle, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("desktop") {
+        return app
+            .path()
+            .desktop_dir()
+            .map_err(|e| format!("获取桌面目录失败: {e}"));
+    }
+    if trimmed.eq_ignore_ascii_case("downloads") {
+        return app
+            .path()
+            .download_dir()
+            .map_err(|e| format!("获取下载目录失败: {e}"));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn sanitize_local_filename(raw: &str) -> String {
+    let base = raw.trim().replace(['\\', '/'], "_");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "未命名文件".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 若目标文件已存在，自动加 (1)/(2)/... 序号，绝不静默覆盖用户本地文件。
+fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(filename);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    for i in 1..1000 {
+        let next_name = if ext.is_empty() {
+            format!("{stem}({i})")
+        } else {
+            format!("{stem}({i}).{ext}")
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{}_{}", chrono::Utc::now().timestamp(), filename))
+}
+
+#[tauri::command]
+fn sw_list_local_dir(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    dir_path: String,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    let resolved = resolve_local_dir_input(&app, &dir_path)?;
+    let resolved_str = resolved.to_string_lossy().to_string();
+    if let Some(reason) = is_hard_blocked_path(&resolved_str) {
+        return Err(reason);
+    }
+    let allowlist = effective_allowlist(&app, &cfg);
+    if !force.unwrap_or(false) && !is_path_in_allowlist(&resolved_str, &allowlist) {
+        return Ok(json!({
+            "ok": false,
+            "needsAuth": true,
+            "suggestedDir": resolved_str,
+            "resolvedPath": resolved_str
+        }));
+    }
+    if !resolved.is_dir() {
+        return Err(format!("本机目录不存在：{resolved_str}"));
+    }
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(&resolved).map_err(|e| format!("读取目录失败: {e}"))?;
+    for item in rd.flatten().take(120) {
+        let path = item.path();
+        let meta = item.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = if is_dir { 0 } else { meta.as_ref().map(|m| m.len()).unwrap_or(0) };
+        let modified_ts = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = item.file_name().to_string_lossy().to_string();
+        entries.push(json!({
+            "name": name,
+            "isDir": is_dir,
+            "size": size,
+            "modifiedTs": modified_ts,
+            "fullPath": path.to_string_lossy().to_string()
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let da = a.get("isDir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let db = b.get("isDir").and_then(|v| v.as_bool()).unwrap_or(false);
+        db.cmp(&da).then_with(|| {
+            let ta = a.get("modifiedTs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tb = b.get("modifiedTs").and_then(|v| v.as_u64()).unwrap_or(0);
+            tb.cmp(&ta)
+        })
+    });
+    entries.truncate(100);
+    Ok(json!({
+        "ok": true,
+        "dir": resolved_str,
+        "entries": entries
+    }))
+}
+
+#[tauri::command]
+async fn sw_save_file_to_local(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    http: State<'_, HttpClientState>,
+    download_url: String,
+    dest_dir: String,
+    filename: String,
+    token: String,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    let dir = resolve_local_dir_input(&app, &dest_dir)?;
+    let dir_str = dir.to_string_lossy().to_string();
+    if let Some(reason) = is_hard_blocked_path(&dir_str) {
+        return Err(reason);
+    }
+    let allowlist = effective_allowlist(&app, &cfg);
+    if !force.unwrap_or(false) && !is_path_in_allowlist(&dir_str, &allowlist) {
+        return Ok(json!({
+            "ok": false,
+            "needsAuth": true,
+            "suggestedDir": dir_str,
+            "targetDir": dir_str
+        }));
+    }
+    let full_url = if download_url.starts_with("http://") || download_url.starts_with("https://") {
+        download_url
+    } else {
+        format!("{}/{}", cfg.base_url.trim_end_matches('/'), download_url.trim_start_matches('/'))
+    };
+    let mut req = http.0.get(&full_url).timeout(Duration::from_secs(120));
+    if !token.trim().is_empty() {
+        req = req.header("x-token", token.trim());
+    }
+    let resp = req.send().await.map_err(|e| format!("下载文件失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取文件内容失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建目标文件夹失败: {e}"))?;
+    let safe_name = sanitize_local_filename(&filename);
+    let target = unique_dest_path(&dir, &safe_name);
+    fs::write(&target, &bytes).map_err(|e| format!("写入本地文件失败: {e}"))?;
+    let final_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+    Ok(json!({
+        "ok": true,
+        "savedPath": target.to_string_lossy().to_string(),
+        "dir": dir_str,
+        "filename": final_name,
+        "size": bytes.len()
+    }))
+}
+
+#[tauri::command]
+fn sw_authorize_local_dir(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    dir_path: String,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    let resolved = resolve_local_dir_input(&app, &dir_path)?;
+    let resolved_str = resolved.to_string_lossy().to_string();
+    if let Some(reason) = is_hard_blocked_path(&resolved_str) {
+        return Err(reason);
+    }
+    let key = normalize_dir_key(&resolved_str);
+    if !cfg.authorized_dirs.iter().any(|d| normalize_dir_key(d) == key) {
+        cfg.authorized_dirs.push(resolved_str);
+        cfg = cfg_state.save(cfg)?;
+    }
+    Ok(json!({
+        "ok": true,
+        "authorizedDirs": cfg.authorized_dirs
+    }))
+}
+
+#[tauri::command]
+fn sw_reveal_in_explorer(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    path: String,
+    open_file: Option<bool>,
+) -> Result<OkResult, String> {
+    let cfg = cfg_state.get();
+    verify_caller_origin(&webview, &cfg.base_url)?;
+    let trimmed = path.trim();
+    if let Some(reason) = is_hard_blocked_path(trimmed) {
+        return Err(reason);
+    }
+    let p = PathBuf::from(trimmed);
+    if open_file.unwrap_or(false) {
+        app.opener()
+            .open_path(p.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| format!("打开文件失败: {e}"))?;
+        return Ok(OkResult { ok: true });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if p.is_file() {
+            std::process::Command::new("explorer")
+                .arg(format!("/select,{}", p.to_string_lossy()))
+                .spawn()
+                .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        } else {
+            std::process::Command::new("explorer")
+                .arg(p.to_string_lossy().to_string())
+                .spawn()
+                .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let target = if p.is_file() {
+            p.parent().unwrap_or(&p).to_path_buf()
+        } else {
+            p
+        };
+        let _ = app.opener().open_path(target.to_string_lossy().to_string(), None::<&str>);
+    }
+    Ok(OkResult { ok: true })
+}
+
 #[tauri::command]
 fn sw_export_diagnostics(
     app: AppHandle,
@@ -1072,6 +1332,10 @@ pub fn run() {
             sw_sync_modified_file,
             sw_notify,
             sw_pick_files,
+            sw_list_local_dir,
+            sw_save_file_to_local,
+            sw_authorize_local_dir,
+            sw_reveal_in_explorer,
             sw_export_diagnostics,
         ])
         .run(tauri::generate_context!())

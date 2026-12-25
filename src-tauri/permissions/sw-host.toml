@@ -22,5 +22,9 @@ commands.allow = [
   "sw_sync_modified_file",
   "sw_notify",
   "sw_pick_files",
+  "sw_list_local_dir",
+  "sw_save_file_to_local",
+  "sw_authorize_local_dir",
+  "sw_reveal_in_explorer",
   "sw_export_diagnostics"
 ]

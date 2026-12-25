@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub auto_upload_logs: bool,
     #[serde(default)]
     pub tray_close_hint_shown: bool,
+    #[serde(default)]
+    pub authorized_dirs: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -41,6 +43,7 @@ impl Default for AppConfig {
             client_id: default_client_id(),
             auto_upload_logs: true,
             tray_close_hint_shown: false,
+            authorized_dirs: Vec::new(),
         }
     }
 }
@@ -136,6 +139,102 @@ pub fn origin_of(url_str: &str) -> Option<String> {
     Some(origin)
 }
 
+/// 将路径规范化为小写、正斜杠、无尾斜杠字符串，用于白名单前缀比较（跨平台单测友好）。
+pub fn normalize_dir_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    // 折叠多余斜杠（保留 Windows 盘符或根）
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+/// 系统敏感目录硬拦截：即便用户请求授权也永久拒绝。
+pub fn is_hard_blocked_path(raw: &str) -> Option<String> {
+    let norm = normalize_dir_key(raw);
+    if norm.is_empty() {
+        return Some("路径不能为空".to_string());
+    }
+    // 拦截盘符根目录（如 C: / C:/ / D: / D:/）或 /
+    if norm == "/" || (norm.len() == 2 && norm.as_bytes()[1] == b':' && norm.as_bytes()[0].is_ascii_alphabetic()) {
+        return Some("出于安全考虑，不允许授权或扫描整个磁盘根目录，请指定具体业务子文件夹。".to_string());
+    }
+    // 拦截路径穿越
+    if norm.split('/').any(|seg| seg == "..") {
+        return Some("路径不允许包含上级跳转（..）。".to_string());
+    }
+    // Windows 系统与程序目录
+    let win_prefixes = [
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+        "c:/system volume information",
+        "c:/$recycle.bin",
+    ];
+    for p in win_prefixes {
+        if norm == p || norm.starts_with(&format!("{p}/")) {
+            return Some("出于系统安全考虑，不允许访问 Windows 系统或程序目录。".to_string());
+        }
+    }
+    // 任意路径下的高敏子目录
+    let sensitive_segs = ["appdata", ".ssh", ".gnupg", ".aws", ".kube"];
+    for seg in norm.split('/') {
+        if sensitive_segs.contains(&seg) {
+            return Some(format!("出于隐私与安全考虑，不允许访问敏感目录（{seg}）。"));
+        }
+    }
+    // Unix 系统目录
+    for p in ["/etc", "/usr", "/sys", "/proc", "/bin", "/sbin", "/dev", "/boot"] {
+        if norm == p || norm.starts_with(&format!("{p}/")) {
+            return Some("出于系统安全考虑，不允许访问系统目录。".to_string());
+        }
+    }
+    None
+}
+
+/// 判断目标路径是否落在任一白名单目录前缀下（先执行硬拦截）。
+pub fn is_path_in_allowlist(target: &str, allowlist: &[String]) -> bool {
+    if is_hard_blocked_path(target).is_some() {
+        return false;
+    }
+    let t = normalize_dir_key(target);
+    for allowed in allowlist {
+        let a = normalize_dir_key(allowed);
+        if a.is_empty() {
+            continue;
+        }
+        if t == a || t.starts_with(&format!("{a}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn default_allowlist_dirs(app: &AppHandle) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(p) = app.path().desktop_dir() {
+        dirs.push(p.to_string_lossy().to_string());
+    }
+    if let Ok(p) = app.path().download_dir() {
+        dirs.push(p.to_string_lossy().to_string());
+    }
+    dirs
+}
+
+pub fn effective_allowlist(app: &AppHandle, cfg: &AppConfig) -> Vec<String> {
+    let mut list = default_allowlist_dirs(app);
+    for d in &cfg.authorized_dirs {
+        if !d.trim().is_empty() {
+            list.push(d.clone());
+        }
+    }
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +245,19 @@ mod tests {
         assert_eq!(validate_base_url("http://127.0.0.1:8001/").unwrap(), "http://127.0.0.1:8001");
         assert!(validate_base_url("http://shegong.me").is_err());
         assert!(validate_base_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn test_hard_blocked_and_allowlist() {
+        assert!(is_hard_blocked_path("C:\\Windows\\System32").is_some());
+        assert!(is_hard_blocked_path("C:\\Users\\demo\\AppData\\Local").is_some());
+        assert!(is_hard_blocked_path("D:\\").is_some());
+        assert!(is_hard_blocked_path("D:\\YJR\\..\\Windows").is_some());
+        assert!(is_hard_blocked_path("D:\\YJR\\项目\\社区A").is_none());
+
+        let allow = vec!["C:\\Users\\demo\\Desktop".to_string(), "D:\\SW_Work".to_string()];
+        assert!(is_path_in_allowlist("d:\\sw_work\\23-活动\\计划书.docx", &allow));
+        assert!(!is_path_in_allowlist("d:\\sw_work2\\a.docx", &allow));
+        assert!(!is_path_in_allowlist("D:\\Other\\a.docx", &allow));
     }
 }
