@@ -1,6 +1,6 @@
 [package]
 name = "social-worker-desktop"
-version = "0.6.1"
+version = "0.6.2"
 description = "社工工作台 Windows 10/11 桌面客户端（Tauri 2）"
 edition = "2021"
 
