@@ -1,7 +1,6 @@
 use crate::config::ConfigState;
 use crate::diagnostics::LogBuffer;
-use crate::office::OfficeWatchRegistry;
-use crate::{encode_path_segment, HttpClientState};
+use crate::HttpClientState;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,20 +17,6 @@ pub struct RemoteLogEntry {
     pub message: String,
     pub detail: Value,
     pub ts: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct DebugCommand {
-    id: String,
-    command: String,
-    #[serde(default)]
-    _payload: Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct PollResp {
-    #[serde(default)]
-    commands: Vec<DebugCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +68,7 @@ impl TelemetryState {
         self.last_event_route.lock().unwrap().clone()
     }
 
-    /// 仅保存在内存中供后台上报/调试轮询使用，严禁写入磁盘或日志。
+    /// 仅保存在内存中供后台上报/事件轮询使用，严禁写入磁盘或日志。
     pub fn set_token(&self, token: String) {
         let mut guard = self.auth_token.lock().unwrap();
         let clean = token.trim().to_string();
@@ -224,49 +209,18 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
         }
     });
 
-    let app_for_dbg = app;
+    let app_for_ev = app;
     tauri::async_runtime::spawn(async move {
-        let client = app_for_dbg.state::<HttpClientState>().0.clone();
+        let client = app_for_ev.state::<HttpClientState>().0.clone();
 
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
-            let cfg = app_for_dbg.state::<ConfigState>().get();
-            let tel = app_for_dbg.state::<Arc<TelemetryState>>().inner().clone();
+            let cfg = app_for_ev.state::<ConfigState>().get();
+            let tel = app_for_ev.state::<Arc<TelemetryState>>().inner().clone();
             let tok = tel.token();
             if tok.is_empty() {
                 continue;
             }
-            let poll_url = format!(
-                "{}/sw-api/api/client/debug/poll?client_id={}&app_version={}&os_info={}",
-                cfg.base_url.trim_end_matches('/'),
-                encode_path_segment(&cfg.client_id),
-                env!("CARGO_PKG_VERSION"),
-                os_info_str(),
-            );
-            let resp = match client.get(&poll_url).header("x-token", &tok).send().await {
-                Ok(r) if r.status().is_success() => r,
-                _ => continue,
-            };
-            let body: PollResp = match resp.json().await {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            for cmd in body.commands {
-                let (status, result) = execute_allowlisted_debug(&app_for_dbg, &client, &cmd.command).await;
-                let report_url = format!(
-                    "{}/sw-api/api/client/debug/report/{}",
-                    cfg.base_url.trim_end_matches('/'),
-                    cmd.id,
-                );
-                let _ = client
-                    .post(&report_url)
-                    .header("x-token", &tok)
-                    .json(&json!({ "status": status, "result": result }))
-                    .send()
-                    .await;
-            }
-
-            // 同步轮询业务实时事件（飞书 /现场 回流、督导驳回/通过、待审提交）
             let ev_url = format!(
                 "{}/sw-api/api/client/events/poll?limit=10",
                 cfg.base_url.trim_end_matches('/'),
@@ -278,69 +232,17 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
                             if !ev.route.is_empty() {
                                 tel.set_last_event_route(ev.route.clone());
                             }
-                            let _ = app_for_dbg
+                            let _ = app_for_ev
                                 .notification()
                                 .builder()
                                 .title(&ev.title)
                                 .body(&ev.body)
                                 .show();
-                            let _ = app_for_dbg.emit_to("main", "sw-host:desktop-event", &ev);
+                            let _ = app_for_ev.emit_to("main", "sw-host:desktop-event", &ev);
                         }
                     }
                 }
             }
         }
     });
-}
-
-async fn execute_allowlisted_debug(
-    app: &AppHandle,
-    client: &reqwest::Client,
-    command: &str,
-) -> (&'static str, Value) {
-    let tel = app.state::<Arc<TelemetryState>>().inner().clone();
-    let cfg = app.state::<ConfigState>().get();
-    match command {
-        "dump_logs" => {
-            let dump = app.state::<Arc<LogBuffer>>().dump();
-            tel.enqueue("info", "debug", "远程诊断触发日志快照", json!({ "snapshot_len": dump.len() }));
-            tel.trigger_flush();
-            ("done", json!({ "ok": true, "snapshot_tail": dump.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>() }))
-        }
-        "health_check" => {
-            let probe_url = format!("{}/app/", cfg.base_url.trim_end_matches('/'));
-            let server_ok = client
-                .get(&probe_url)
-                .send()
-                .await
-                .map(|r| r.status().is_success() || r.status().is_redirection())
-                .unwrap_or(false);
-            let watch_count = app.state::<OfficeWatchRegistry>().count();
-            (
-                "done",
-                json!({
-                    "ok": true,
-                    "client_id": cfg.client_id,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "os": os_info_str(),
-                    "server_ok": server_ok,
-                    "watch_count": watch_count,
-                }),
-            )
-        }
-        "reload_ui" => {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.eval("location.reload()");
-            }
-            ("done", json!({ "ok": true, "reloaded": true }))
-        }
-        "check_update" => {
-            let res = crate::check_for_update(app, false).await;
-            match res {
-                Ok(v) => ("done", v),
-                Err(e) => ("failed", json!({ "ok": false, "error": e })),
-            }
-        }
-        other => ("failed", json!({ "ok": false, "error": format!("未授权指令: {other}") })),
-    }
 }
