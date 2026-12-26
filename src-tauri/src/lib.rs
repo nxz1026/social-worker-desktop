@@ -397,6 +397,7 @@ pub fn run() {
             pet::sw_pet_set_visible,
             pet::sw_pet_set_state,
             pet::sw_pet_open_main,
+            pet::sw_pet_quit,
         ])
         .run(tauri::generate_context!())
         .expect("启动社工工作台桌面客户端失败");

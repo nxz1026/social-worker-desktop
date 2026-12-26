@@ -77,3 +77,8 @@ pub async fn sw_pet_set_visible(
     }
     Ok(OkResult { ok: true })
 }
+
+#[tauri::command]
+pub fn sw_pet_quit(app: AppHandle) {
+    app.exit(0);
+}

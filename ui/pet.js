@@ -166,6 +166,8 @@
         });
     } else if (act === 'hide') {
       invoke('sw_pet_set_visible', { visible: false }).catch(function () {});
+    } else if (act === 'quit') {
+      invoke('sw_pet_quit').catch(function () {});
     }
   });
 
