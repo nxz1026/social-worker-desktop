@@ -1,6 +1,6 @@
 [package]
 name = "social-worker-desktop"
-version = "0.6.4"
+version = "0.6.5"
 description = "社工工作台 Windows 10/11 桌面客户端（Tauri 2）"
 edition = "2021"
 
@@ -12,7 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "devtools"] }
+tauri = { version = "2", features = ["tray-icon", "devtools", "image-png"] }
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"

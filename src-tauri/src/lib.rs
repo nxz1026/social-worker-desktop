@@ -181,6 +181,7 @@ fn show_main_and_hash(app: &AppHandle, hash: Option<&str>) {
 
 fn open_settings_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
@@ -366,7 +367,7 @@ fn sw_set_server_config(
 }
 
 #[tauri::command]
-fn sw_open_settings(
+async fn sw_open_settings(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
@@ -1281,7 +1282,7 @@ fn sw_pet_set_state(app: AppHandle, state: String, message: Option<String>) -> R
 }
 
 #[tauri::command]
-fn sw_pet_set_visible(
+async fn sw_pet_set_visible(
     app: AppHandle,
     cfg_state: State<'_, ConfigState>,
     visible: bool,
@@ -1340,9 +1341,8 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&open_dash, &open_cp, &toggle_pet, &open_latest, &open_cfg, &check_upd, &export_log, &quit])?;
 
     let mut builder = TrayIconBuilder::new().menu(&menu).tooltip("社工工作台");
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
+    let tray_icon = tauri::include_image!("icons/tray-icon.png");
+    builder = builder.icon(tray_icon);
     builder
         .on_menu_event(|app, ev| match ev.id.as_ref() {
             "open_dash" => show_main_and_hash(app, Some("#/dashboard")),
@@ -1355,23 +1355,29 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "toggle_pet" => {
-                let cfg_state = app.state::<ConfigState>();
-                let mut cfg = cfg_state.get();
-                let next = !cfg.show_pet;
-                cfg.show_pet = next;
-                let _ = cfg_state.save(cfg);
-                if next {
-                    let _ = ensure_pet_window(app);
-                } else if let Some(win) = app.get_webview_window("pet") {
-                    let _ = win.hide();
-                }
+                let app_c = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let cfg_state = app_c.state::<ConfigState>();
+                    let mut cfg = cfg_state.get();
+                    let next = !cfg.show_pet;
+                    cfg.show_pet = next;
+                    let _ = cfg_state.save(cfg);
+                    if next {
+                        let _ = ensure_pet_window(&app_c);
+                    } else if let Some(win) = app_c.get_webview_window("pet") {
+                        let _ = win.hide();
+                    }
+                });
             }
             "open_latest" => {
                 let route = app.state::<Arc<TelemetryState>>().last_event_route();
                 show_main_and_hash(app, route.as_deref().or(Some("#/dashboard")));
             }
             "open_cfg" => {
-                let _ = open_settings_window(app);
+                let app_c = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_settings_window(&app_c);
+                });
             }
             "check_upd" => {
                 let app_c = app.clone();
