@@ -125,10 +125,31 @@
     }, 230);
   });
 
+  function closeMenu() {
+    menu.classList.remove('open');
+  }
+
   // Right click -> functional context menu
   stage.addEventListener('contextmenu', function (ev) {
     ev.preventDefault();
-    menu.classList.toggle('open');
+    var willOpen = !menu.classList.contains('open');
+    menu.classList.toggle('open', willOpen);
+    if (willOpen) {
+      try { window.focus(); } catch (e) {}
+    }
+  });
+
+  // Auto-close menu on blur, hide, Escape, or outside click
+  window.addEventListener('blur', closeMenu);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) closeMenu();
+  });
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') closeMenu();
+  });
+  document.addEventListener('click', function (ev) {
+    if (!menu.classList.contains('open')) return;
+    if (!menu.contains(ev.target) && !stage.contains(ev.target)) closeMenu();
   });
 
   menu.addEventListener('click', function (ev) {
@@ -167,7 +188,10 @@
     } else if (act === 'hide') {
       invoke('sw_pet_set_visible', { visible: false }).catch(function () {});
     } else if (act === 'quit') {
-      invoke('sw_pet_quit').catch(function () {});
+      invoke('sw_pet_quit').catch(function (err) {
+        console.error('sw_pet_quit failed:', err);
+        showBubble('退出失败，请从右下角托盘退出', 2800);
+      });
     }
   });
 
@@ -178,6 +202,7 @@
         var payload = (ev && ev.payload) || {};
         playState(String(payload.state || 'idle'), payload.message ? String(payload.message) : '');
       });
+      window.__TAURI__.event.listen('sw-host:pet-blur', closeMenu);
       return true;
     }
     return false;

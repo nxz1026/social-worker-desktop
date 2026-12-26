@@ -10,6 +10,10 @@
   RMDir /r /REBOOTOK "$LOCALAPPDATA\社工工作台"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\社工工作台"
 
+  ; 显式重建桌面与开始菜单快捷方式（确保静默覆盖升级后图标与入口始终存在）
+  CreateShortCut "$DESKTOP\social-worker.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
+  CreateShortCut "$SMPROGRAMS\social-worker.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
+
   ; 通知资源管理器刷新桌面与图标缓存
   System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 !macroend

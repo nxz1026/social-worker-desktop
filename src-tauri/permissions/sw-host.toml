@@ -28,5 +28,6 @@ commands.allow = [
   "sw_pet_start_drag",
   "sw_pet_set_visible",
   "sw_pet_set_state",
-  "sw_pet_open_main"
+  "sw_pet_open_main",
+  "sw_pet_quit"
 ]

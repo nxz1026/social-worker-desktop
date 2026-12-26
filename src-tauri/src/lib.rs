@@ -332,6 +332,9 @@ pub fn run() {
         .on_window_event(|win, ev| {
             if win.label() == "pet" {
                 match ev {
+                    WindowEvent::Focused(false) => {
+                        let _ = win.emit("sw-host:pet-blur", json!({}));
+                    }
                     WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) => {
                         emit_pet_state(win.app_handle(), "thinking", "松手就帮你收好材料～");
                     }
