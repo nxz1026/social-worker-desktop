@@ -22,7 +22,7 @@ impl LogBuffer {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
         let sanitized = sanitize(msg.as_ref());
         let line = format!("[{ts}] {sanitized}");
-        let mut guard = self.lines.lock().unwrap();
+        let mut guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_LOG_LINES {
             guard.pop_front();
         }
@@ -32,7 +32,7 @@ impl LogBuffer {
     pub fn dump(&self) -> String {
         self.lines
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect::<Vec<_>>()

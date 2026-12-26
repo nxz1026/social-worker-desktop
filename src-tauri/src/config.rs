@@ -96,11 +96,11 @@ impl ConfigState {
     }
 
     pub fn get(&self) -> AppConfig {
-        self.config.lock().unwrap().clone()
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn save(&self, next: AppConfig) -> Result<AppConfig, String> {
-        let mut guard = self.config.lock().unwrap();
+        let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
         let data = serde_json::to_string_pretty(&next)
             .map_err(|e| format!("序列化配置失败: {e}"))?;
         if let Some(parent) = self.path.parent() {

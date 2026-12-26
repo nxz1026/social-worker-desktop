@@ -60,17 +60,17 @@ impl TelemetryState {
 
     pub fn set_last_event_route(&self, route: String) {
         if !route.trim().is_empty() {
-            *self.last_event_route.lock().unwrap() = Some(route.trim().to_string());
+            *self.last_event_route.lock().unwrap_or_else(|e| e.into_inner()) = Some(route.trim().to_string());
         }
     }
 
     pub fn last_event_route(&self) -> Option<String> {
-        self.last_event_route.lock().unwrap().clone()
+        self.last_event_route.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 仅保存在内存中供后台上报/事件轮询使用，严禁写入磁盘或日志。
     pub fn set_token(&self, token: String) {
-        let mut guard = self.auth_token.lock().unwrap();
+        let mut guard = self.auth_token.lock().unwrap_or_else(|e| e.into_inner());
         let clean = token.trim().to_string();
         let became_ready = guard.is_empty() && !clean.is_empty();
         *guard = clean;
@@ -80,7 +80,7 @@ impl TelemetryState {
     }
 
     pub fn token(&self) -> String {
-        self.auth_token.lock().unwrap().clone()
+        self.auth_token.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn enqueue(
@@ -101,7 +101,7 @@ impl TelemetryState {
             detail: sanitize_detail(detail),
             ts: Utc::now().to_rfc3339(),
         };
-        let mut guard = self.pending.lock().unwrap();
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(entry);
         if guard.len() > 200 {
             let overflow = guard.len() - 200;
@@ -115,13 +115,13 @@ impl TelemetryState {
     }
 
     fn drain_batch(&self, max_items: usize) -> Vec<RemoteLogEntry> {
-        let mut guard = self.pending.lock().unwrap();
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let n = guard.len().min(max_items);
         guard.drain(0..n).collect()
     }
 
     fn requeue_front(&self, mut items: Vec<RemoteLogEntry>) {
-        let mut guard = self.pending.lock().unwrap();
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         items.append(&mut *guard);
         if items.len() > 200 {
             let overflow = items.len() - 200;

@@ -154,7 +154,7 @@ impl OfficeWatchRegistry {
     }
 
     pub fn upload_lock_for(&self, watch_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.upload_locks.lock().unwrap();
+        let mut locks = self.upload_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks
             .entry(watch_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -162,22 +162,22 @@ impl OfficeWatchRegistry {
     }
 
     pub fn count(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn get(&self, watch_id: &str) -> Option<WatchEntry> {
-        self.entries.lock().unwrap().get(watch_id).cloned()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(watch_id).cloned()
     }
 
     pub fn update_hash(&self, watch_id: &str, sha256: String) {
-        if let Some(entry) = self.entries.lock().unwrap().get_mut(watch_id) {
+        if let Some(entry) = self.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(watch_id) {
             entry.last_sha256 = sha256.clone();
             entry.base_sha256 = sha256;
         }
     }
 
     pub fn active_edits(&self) -> Vec<ActiveEdit> {
-        let guard = self.entries.lock().unwrap();
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .values()
             .map(|e| ActiveEdit {
@@ -207,9 +207,9 @@ impl OfficeWatchRegistry {
 
         // 先清理旧同 id watcher，并在超限时淘汰最老未锁定项
         {
-            let mut ws = self.watchers.lock().unwrap();
+            let mut ws = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
             ws.remove(&watch_id);
-            let mut es = self.entries.lock().unwrap();
+            let mut es = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             while ws.len() >= MAX_WATCHERS {
                 let oldest = es
                     .values()
@@ -236,7 +236,7 @@ impl OfficeWatchRegistry {
                 return;
             }
             {
-                let mut ts = last_emit_ref.lock().unwrap();
+                let mut ts = last_emit_ref.lock().unwrap_or_else(|e| e.into_inner());
                 if ts.elapsed() < Duration::from_millis(1200) {
                     return;
                 }
@@ -261,7 +261,7 @@ impl OfficeWatchRegistry {
                 }
                 let new_sha = sha256_hex(&bytes);
                 let cur = {
-                    let guard = entries_c.lock().unwrap();
+                    let guard = entries_c.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(c) = guard.get(&wid_c) else { return };
                     if c.last_sha256 == new_sha {
                         return;
@@ -286,7 +286,7 @@ impl OfficeWatchRegistry {
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|| new_sha.clone());
                             let should_notify = {
-                                let mut guard = entries_c.lock().unwrap();
+                                let mut guard = entries_c.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(slot) = guard.get_mut(&wid_c) {
                                     slot.last_sha256 = new_sha.clone();
                                     slot.base_sha256 = server_sha;
@@ -373,7 +373,7 @@ impl OfficeWatchRegistry {
             .watch(&watch_dir, RecursiveMode::NonRecursive)
             .map_err(|e| format!("监听目录失败: {e}"))?;
 
-        self.watchers.lock().unwrap().insert(watch_id, watcher);
+        self.watchers.lock().unwrap_or_else(|e| e.into_inner()).insert(watch_id, watcher);
         Ok(())
     }
 }

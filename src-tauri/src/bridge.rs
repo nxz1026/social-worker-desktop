@@ -122,20 +122,11 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     getActiveEdits: function () {{
       return invoke('sw_get_active_edits');
     }},
-    takePendingFiles: function () {{
-      return invoke('sw_take_pending_files');
-    }},
     peekPendingFiles: function () {{
       return invoke('sw_peek_pending_files');
     }},
     clearPendingFiles: function () {{
       return invoke('sw_clear_pending_files');
-    }},
-    syncModifiedFile: function (watchId) {{
-      return invoke('sw_sync_modified_file', {{
-        watchId: String(watchId || ''),
-        token: readToken()
-      }});
     }},
     notify: function (opts) {{
       var o = opts || {{}};
@@ -179,9 +170,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
       return invoke('sw_pet_set_visible', {{
         visible: Boolean(visible)
       }});
-    }},
-    openDevTools: function () {{
-      return invoke('sw_open_devtools');
     }},
     capabilities: ['local_fs', 'wps_sync', 'feishu_events', 'v7_deliverables'],
     listLocalDir: function (opts) {{
