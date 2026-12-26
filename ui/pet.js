@@ -53,7 +53,7 @@
     }
     var p = video.play();
     if (p && typeof p.catch === 'function') p.catch(function () {});
-    if (message) showBubble(message, cfg.loop ? 3200 : 2800);
+    if (message) showBubble(message, cfg.loop ? 3400 : 3000);
 
     // Non-looping clips automatically return to idle after finishing
     if (!cfg.loop) {
@@ -89,7 +89,7 @@
     dragStart = null;
   });
 
-  // Single click -> celebrate; double click -> open workbench
+  // Single click -> lightweight status tip; double click -> open workbench
   var clickTimer = null;
   stage.addEventListener('click', function () {
     if (menu.classList.contains('open')) {
@@ -104,11 +104,11 @@
     }
     clickTimer = setTimeout(function () {
       clickTimer = null;
-      playState('celebrate', '加油～');
+      showBubble('双子星待命中 · 右键打开菜单', 2200);
     }, 230);
   });
 
-  // Right click -> lightweight context menu
+  // Right click -> functional context menu
   stage.addEventListener('contextmenu', function (ev) {
     ev.preventDefault();
     menu.classList.toggle('open');
@@ -123,20 +123,31 @@
       invoke('sw_pet_open_main', { hash: '#/dashboard' }).catch(function () {});
     } else if (act === 'open-copilot') {
       invoke('sw_pet_open_main', { hash: '#/copilot' }).catch(function () {});
+    } else if (act === 'open-people') {
+      invoke('sw_pet_open_main', { hash: '#/people' }).catch(function () {});
+    } else if (act === 'open-settings') {
+      invoke('sw_open_settings').catch(function () {
+        showBubble('打开设置失败', 2200);
+      });
+    } else if (act === 'check-update') {
+      showBubble('正在检查更新…', 4000);
+      invoke('sw_check_update')
+        .then(function (res) {
+          if (res && res.hasUpdate) {
+            showBubble('发现新版本 v' + String(res.version || ''), 3500);
+          } else {
+            showBubble('已是最新版本', 2600);
+          }
+        })
+        .catch(function () {
+          showBubble('检查更新失败', 2600);
+        });
     } else if (act === 'hide') {
       invoke('sw_pet_set_visible', { visible: false }).catch(function () {});
-    } else if (act && CLIPS[act]) {
-      var labels = {
-        thinking: '正在努力思考中…',
-        celebrate: '太棒啦！',
-        rescue: '别慌，我来救场！',
-        scold: '注意检查红灯哦～',
-      };
-      playState(act, labels[act] || '');
     }
   });
 
-  // Listen to state events emitted from Rust / main workbench
+  // Listen to task-driven state events emitted from Rust / main workbench
   function bindEvents() {
     if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
       window.__TAURI__.event.listen('sw-host:pet-state', function (ev) {

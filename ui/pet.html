@@ -31,7 +31,6 @@
       width: auto;
       height: auto;
       pointer-events: none;
-      filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.16));
       transition: opacity 0.12s ease;
     }
     #bubble {
@@ -54,6 +53,7 @@
       max-width: 94%;
       overflow: hidden;
       text-overflow: ellipsis;
+      z-index: 15;
     }
     #bubble.show { opacity: 1; }
     #menu {
@@ -67,7 +67,7 @@
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
       display: none;
       flex-direction: column;
-      min-width: 132px;
+      min-width: 142px;
       z-index: 20;
     }
     #menu.open { display: flex; }
@@ -76,29 +76,29 @@
       background: transparent;
       color: #1f2937;
       text-align: left;
-      padding: 6px 10px;
+      padding: 4px 10px;
       border-radius: 6px;
-      font-size: 12px;
+      font-size: 11.5px;
+      line-height: 1.45;
       cursor: pointer;
     }
     #menu button:hover { background: #ecfdf5; color: #047857; }
-    #menu hr { border: none; border-top: 1px solid #f3f4f6; margin: 3px 4px; }
+    #menu hr { border: none; border-top: 1px solid #eef0f3; margin: 3px 4px; }
   </style>
 </head>
 <body>
-  <div id="stage" title="拖拽移动 · 单击互动 · 双击打开工作台 · 右键菜单">
+  <div id="stage" title="拖拽移动 · 单击查看提示 · 双击打开工作台 · 右键功能菜单">
     <div id="bubble"></div>
     <video id="pet-video" autoplay loop muted playsinline src="pet/idle.webm"></video>
   </div>
 
   <div id="menu">
-    <button type="button" data-act="open-main">打开工作台</button>
-    <button type="button" data-act="open-copilot">呼出 AI 助手</button>
+    <button type="button" data-act="open-main">打开今日工作台</button>
+    <button type="button" data-act="open-copilot">呼出 AI 业务副驾</button>
+    <button type="button" data-act="open-people">人员通讯录</button>
     <hr />
-    <button type="button" data-act="thinking">思考中动画</button>
-    <button type="button" data-act="celebrate">击掌庆祝</button>
-    <button type="button" data-act="rescue">单体拯救彩蛋</button>
-    <button type="button" data-act="scold">单体督促彩蛋</button>
+    <button type="button" data-act="open-settings">桌面端设置</button>
+    <button type="button" data-act="check-update">检查更新</button>
     <hr />
     <button type="button" data-act="hide">隐藏桌宠</button>
   </div>

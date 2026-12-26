@@ -1268,12 +1268,15 @@ fn sw_pet_open_main(app: AppHandle, hash: Option<String>) -> Result<OkResult, St
     Ok(OkResult { ok: true })
 }
 
+pub fn emit_pet_state(app: &AppHandle, state: &str, message: &str) {
+    let valid = matches!(state, "idle" | "thinking" | "celebrate" | "rescue" | "scold");
+    let st = if valid { state } else { "idle" };
+    let _ = app.emit_to("pet", "sw-host:pet-state", json!({ "state": st, "message": message }));
+}
+
 #[tauri::command]
 fn sw_pet_set_state(app: AppHandle, state: String, message: Option<String>) -> Result<OkResult, String> {
-    let valid = matches!(state.as_str(), "idle" | "thinking" | "celebrate" | "rescue" | "scold");
-    let st = if valid { state } else { "idle".to_string() };
-    let msg = message.unwrap_or_default();
-    let _ = app.emit_to("pet", "sw-host:pet-state", json!({ "state": st, "message": msg }));
+    emit_pet_state(&app, &state, message.as_deref().unwrap_or(""));
     Ok(OkResult { ok: true })
 }
 
@@ -1304,7 +1307,7 @@ fn ensure_pet_window(app: &AppHandle) -> tauri::Result<()> {
     }
     let mut builder = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()))
         .title("社工桌宠")
-        .inner_size(240.0, 175.0)
+        .inner_size(240.0, 210.0)
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -1318,7 +1321,7 @@ fn ensure_pet_window(app: &AppHandle) -> tauri::Result<()> {
         let lw = size.width as f64 / scale;
         let lh = size.height as f64 / scale;
         let x = (lw - 268.0).max(20.0);
-        let y = (lh - 240.0).max(20.0);
+        let y = (lh - 260.0).max(20.0);
         builder = builder.position(x, y);
     }
     let _ = builder.build()?;

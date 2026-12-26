@@ -239,6 +239,12 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
                                 .body(&ev.body)
                                 .show();
                             let _ = app_for_ev.emit_to("main", "sw-host:desktop-event", &ev);
+                            let pet_msg = if ev.title.trim().is_empty() {
+                                "收到新提醒".to_string()
+                            } else {
+                                ev.title.trim().chars().take(16).collect()
+                            };
+                            crate::emit_pet_state(&app_for_ev, "celebrate", &pet_msg);
                         }
                     }
                 }

@@ -42,6 +42,7 @@
       var base = String(cfg.baseUrl || 'https://shegong.me').replace(/\/+$/, '');
       hintEl.textContent = '服务端地址：' + base;
 
+      var startedAt = Date.now();
       try {
         var probe = await invoke('sw_probe_server');
         if (!probe || !probe.ok) {
@@ -50,6 +51,10 @@
         var targetBase = String(probe.baseUrl || base).replace(/\/+$/, '');
         hintEl.textContent = '服务端地址：' + targetBase;
         statusEl.textContent = '连接成功，正在打开工作台…';
+        var waitMs = Math.max(0, 1200 - (Date.now() - startedAt));
+        if (waitMs > 0) {
+          await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
+        }
         location.replace(targetBase + '/app/#/dashboard');
       } catch (err) {
         loadingBar.classList.add('hidden');

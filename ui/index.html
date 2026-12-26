@@ -8,13 +8,26 @@
 </head>
 <body>
   <main class="shell-wrap">
-    <div class="shell-card">
-      <div class="brand-mark">社</div>
+    <div class="shell-card splash-card">
+      <div class="splash-media">
+        <video
+          id="splashVideo"
+          class="splash-video"
+          autoplay
+          loop
+          muted
+          playsinline
+          poster="splash-duo-poster.png"
+          src="splash-duo.webm"
+        ></video>
+      </div>
       <h1>社工工作台</h1>
       <p id="statusText" class="muted">正在连接服务端…</p>
       <p id="serverHint" class="server-hint"></p>
 
-      <div id="loadingBar" class="spinner" aria-hidden="true"></div>
+      <div id="loadingBar" class="progress-bar" aria-hidden="true">
+        <span class="progress-fill"></span>
+      </div>
 
       <div id="errorActions" class="actions hidden">
         <button id="btnRetry" class="btn primary" type="button">重试连接</button>

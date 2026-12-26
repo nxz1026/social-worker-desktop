@@ -320,6 +320,7 @@ impl OfficeWatchRegistry {
                                 backup_path: None,
                                 backup_reused: false,
                             });
+                            crate::emit_pet_state(&app_c, "celebrate", "WPS 已自动回传");
                             return;
                         }
                         Err(err) if err.is_conflict => {
@@ -338,6 +339,7 @@ impl OfficeWatchRegistry {
                                 rel_path: cur.rel_path.clone(),
                                 message: err.message,
                             });
+                            crate::emit_pet_state(&app_c, "rescue", "检测到冲突，已保护原文件");
                             return;
                         }
                         Err(err) => {
