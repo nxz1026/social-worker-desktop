@@ -330,7 +330,31 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|win, ev| {
-            if win.label() == "main" {
+            if win.label() == "pet" {
+                match ev {
+                    WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) => {
+                        emit_pet_state(win.app_handle(), "thinking", "松手就帮你收好材料～");
+                    }
+                    WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                        let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).filter(|s| !s.is_empty()).collect();
+                        if !strs.is_empty() {
+                            let app = win.app_handle();
+                            let approved = app.state::<ApprovedPathsState>();
+                            for s in &strs {
+                                approved.approve(s);
+                            }
+                            {
+                                let pending = app.state::<PendingFilesState>();
+                                pending.0.lock().unwrap_or_else(|e| e.into_inner()).extend(strs.clone());
+                            }
+                            show_main_and_hash(app, None);
+                            let _ = app.emit_to("main", "sw-host:external-files", json!({ "paths": strs }));
+                            emit_pet_state(app, "celebrate", "收到材料啦，快去归档吧 ✨");
+                        }
+                    }
+                    _ => {}
+                }
+            } else if win.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = ev {
                     api.prevent_close();
                     let _ = win.hide();

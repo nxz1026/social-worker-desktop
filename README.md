@@ -1,8 +1,8 @@
-# social-worker-desktop · 社工工作台桌面端（v0.6.6）
+# social-worker-desktop · 社工工作台桌面端（v0.6.7）
 
 面向一线社工的 **Windows 10/11 桌面客户端**（**Tauri 2** + Rust 原生宿主 + WebView2）。采用纯 **v7** 轻壳设计，在线加载 `social-worker` `/app/` 前端并通过 `window.SW_HOST` 注入本地原生能力。
 
-## 核心能力（v0.6.6）
+## 核心能力（v0.6.7）
 
 - **纯 v7 交付物 WPS 协同**（`sw_open_deliverable`）：一键用本地 WPS/Word/Excel 打开服务端资产；保存检测稳定后自动回传 `POST /api/v7/units/{unit_id}/deliverables/{key}/wps-sync`，携带 `expected_sha256` 乐观锁防止覆盖他人新版（冲突返回 `409` 并提示），回传后服务端自动加 `wps_edited` 精修锁。
 - **收件箱直传与本地导出**：支持 `sw_upload_to_inbox`（资源管理器右键「发送到社工工作台」或拖拽批量投喂活动收件箱）、`sw_export_unit_to_local_dir`（导出服务单元 `.zip` 并安全解压至本地目录）。
@@ -22,6 +22,6 @@
 ## 文档导航
 
 - [需求与架构设计](docs/需求与架构设计.md) — 架构与 `window.SW_HOST` 契约
-- [实施记录](docs/实施记录.md) — `v0.1.0` 至 `v0.6.6` 发版与更新源记录
+- [实施记录](docs/实施记录.md) — `v0.1.0` 至 `v0.6.7` 发版与更新源记录
 - [v05-本地磁盘受控协作实施方案](docs/v05-本地磁盘受控协作实施方案.md) — 白名单与安全护栏说明
 - [产品备忘与灵感](docs/产品备忘与灵感.md) — Filee 风格拖拽环形菜单灵感与图标打磨备忘

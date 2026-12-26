@@ -89,6 +89,23 @@
     dragStart = null;
   });
 
+  var btnCare = document.getElementById('btn-care');
+  var CARE_KEY = 'sw_pet_care_on';
+  var careTimer = null;
+  var careEnabled = false;
+  try { careEnabled = localStorage.getItem(CARE_KEY) === '1'; } catch (e) {}
+
+  function updateCareUi() {
+    if (btnCare) btnCare.textContent = '喝水护眼提醒：' + (careEnabled ? '开' : '关');
+    if (careTimer) { clearInterval(careTimer); careTimer = null; }
+    if (careEnabled) {
+      careTimer = setInterval(function () {
+        showBubble('忙了快一小时啦，喝口水歇歇眼睛吧 ☕', 4800);
+      }, 50 * 60 * 1000);
+    }
+  }
+  updateCareUi();
+
   // Single click -> lightweight status tip; double click -> open workbench
   var clickTimer = null;
   stage.addEventListener('click', function () {
@@ -104,7 +121,7 @@
     }
     clickTimer = setTimeout(function () {
       clickTimer = null;
-      showBubble('双子星待命中 · 右键打开菜单', 2200);
+      showBubble('双子星陪你干活中 · 拖文件给我或右键菜单 ✨', 2600);
     }, 230);
   });
 
@@ -125,6 +142,11 @@
       invoke('sw_pet_open_main', { hash: '#/copilot' }).catch(function () {});
     } else if (act === 'open-people') {
       invoke('sw_pet_open_main', { hash: '#/people' }).catch(function () {});
+    } else if (act === 'toggle-care') {
+      careEnabled = !careEnabled;
+      try { localStorage.setItem(CARE_KEY, careEnabled ? '1' : '0'); } catch (e) {}
+      updateCareUi();
+      showBubble(careEnabled ? '好哒，每 50 分钟提醒你喝口水 ☕' : '已关闭喝水护眼提醒', 2800);
     } else if (act === 'open-settings') {
       invoke('sw_open_settings').catch(function () {
         showBubble('打开设置失败', 2200);

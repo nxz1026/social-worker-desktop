@@ -40,7 +40,7 @@
       transform: translateX(-50%);
       background: rgba(255, 255, 255, 0.96);
       color: #1f2937;
-      border: 1px solid #d1fae5;
+      border: 1px solid #d5ece2;
       border-radius: 10px;
       padding: 3px 9px;
       font-size: 11px;
@@ -82,7 +82,7 @@
       line-height: 1.45;
       cursor: pointer;
     }
-    #menu button:hover { background: #ecfdf5; color: #047857; }
+    #menu button:hover { background: #ecf7f2; color: #246658; }
     #menu hr { border: none; border-top: 1px solid #eef0f3; margin: 3px 4px; }
   </style>
 </head>
@@ -94,9 +94,10 @@
 
   <div id="menu">
     <button type="button" data-act="open-main">打开今日工作台</button>
-    <button type="button" data-act="open-copilot">呼出 AI 业务副驾</button>
+    <button type="button" data-act="open-copilot">呼出 AI 小搭档</button>
     <button type="button" data-act="open-people">人员通讯录</button>
     <hr />
+    <button type="button" data-act="toggle-care" id="btn-care">喝水护眼提醒：关</button>
     <button type="button" data-act="open-settings">桌面端设置</button>
     <button type="button" data-act="check-update">检查更新</button>
     <hr />

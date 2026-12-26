@@ -17,7 +17,7 @@ pub fn ensure_pet_window(app: &AppHandle) -> tauri::Result<()> {
     }
     let mut builder = WebviewWindowBuilder::new(app, "pet", WebviewUrl::App("pet.html".into()))
         .title("社工桌宠")
-        .inner_size(240.0, 210.0)
+        .inner_size(240.0, 232.0)
         .resizable(false)
         .decorations(false)
         .transparent(true)
