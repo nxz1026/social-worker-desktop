@@ -1,4 +1,6 @@
-use crate::config::{verify_url_origin, ConfigState};
+use crate::config::{
+    effective_allowlist, is_hard_blocked_path, is_path_in_allowlist, verify_url_origin, ConfigState,
+};
 use crate::diagnostics::LogBuffer;
 use crate::office::{sha256_hex, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use crate::telemetry::TelemetryState;
@@ -74,6 +76,7 @@ pub async fn sw_open_deliverable(
     filename: String,
     expected_sha256: String,
     local_project_dir: Option<String>,
+    activity_subdir: Option<String>,
     token: String,
 ) -> Result<OpenFileResult, String> {
     let cfg = cfg_state.get();
@@ -115,9 +118,33 @@ pub async fn sw_open_deliverable(
     };
     let custom_dir = local_project_dir.as_deref().unwrap_or("").trim();
     let local_path = if !custom_dir.is_empty() {
-        let dir = std::path::PathBuf::from(custom_dir);
-        let _ = fs::create_dir_all(&dir);
-        dir.join(crate::office::sanitize_filename(&filename))
+        let allowlist = effective_allowlist(&app, &cfg);
+        let deny_reason = if let Some(reason) = is_hard_blocked_path(custom_dir) {
+            Some(reason)
+        } else if !is_path_in_allowlist(custom_dir, &allowlist) {
+            Some("目标目录不在授权白名单内".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = deny_reason {
+            tel.enqueue(
+                "warn",
+                "office",
+                format!("拒绝写入非授权目录，已回退到工作区缓存: {reason}"),
+                json!({ "dir": custom_dir }),
+            );
+            workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename)
+        } else {
+            let dir = std::path::PathBuf::from(custom_dir);
+            let sub = activity_subdir.as_deref().unwrap_or("").trim();
+            let target_dir = if !sub.is_empty() {
+                dir.join(crate::office::sanitize_filename(sub))
+            } else {
+                dir
+            };
+            let _ = fs::create_dir_all(&target_dir);
+            target_dir.join(crate::office::sanitize_filename(&filename))
+        }
     } else {
         workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename)
     };

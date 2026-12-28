@@ -88,6 +88,7 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         filename: String(o.filename || 'document.docx'),
         expectedSha256: String(o.expectedSha256 || ''),
         localProjectDir: String(o.localProjectDir || ''),
+        activitySubdir: String(o.activitySubdir || ''),
         token: readToken()
       }});
     }},

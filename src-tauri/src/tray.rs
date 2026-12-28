@@ -1,16 +1,33 @@
 use crate::config::ConfigState;
-use crate::diagnostics::{export_diagnostics_file, LogBuffer};
-use crate::office::OfficeWatchRegistry;
 use crate::pet::ensure_pet_window;
 use crate::telemetry::TelemetryState;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
-use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
+
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+struct ResetGuard;
+
+impl ResetGuard {
+    fn acquire() -> Option<Self> {
+        UPDATING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| ResetGuard)
+    }
+}
+
+impl Drop for ResetGuard {
+    fn drop(&mut self) {
+        UPDATING.store(false, Ordering::SeqCst);
+    }
+}
 
 pub fn show_main_and_hash(app: &AppHandle, hash: Option<&str>) {
     if let Some(win) = app.get_webview_window("main") {
@@ -42,6 +59,10 @@ pub fn open_settings_window(app: &AppHandle) -> Result<(), String> {
 }
 
 pub async fn check_for_update(app: &AppHandle, install_if_found: bool) -> Result<Value, String> {
+    let _guard = match ResetGuard::acquire() {
+        Some(guard) => guard,
+        None => return Ok(json!({ "ok": true, "busy": true, "message": "正在检查或下载更新中" })),
+    };
     let tel = app.state::<Arc<TelemetryState>>().inner().clone();
     let updater = app.updater().map_err(|e| format!("初始化更新器失败: {e}"))?;
     match updater.check().await {
@@ -87,14 +108,6 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .icon(tray_icon)
         .on_menu_event(|app, ev| match ev.id.as_ref() {
             "open_dash" => show_main_and_hash(app, Some("#/dashboard")),
-            "open_cp" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                    let _ = win.eval("try { if (typeof window.SW_OPEN_COPILOT === 'function') window.SW_OPEN_COPILOT(); else location.hash = '#/copilot'; } catch (e) {}");
-                }
-            }
             "toggle_pet" => {
                 let app_c = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -110,37 +123,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     }
                 });
             }
-            "open_latest" => {
-                let route = app.state::<Arc<TelemetryState>>().last_event_route();
-                show_main_and_hash(app, route.as_deref().or(Some("#/dashboard")));
-            }
             "open_cfg" => {
                 let app_c = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = open_settings_window(&app_c);
                 });
-            }
-            "check_upd" => {
-                let app_c = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    match check_for_update(&app_c, true).await {
-                        Ok(v) if v.get("hasUpdate").and_then(|x| x.as_bool()) == Some(false) => {
-                            let _ = app_c.notification().builder().title("已是最新版本").body(format!("当前版本 v{}", env!("CARGO_PKG_VERSION"))).show();
-                        }
-                        Err(e) => {
-                            let _ = app_c.notification().builder().title("检查更新失败").body(&e).show();
-                        }
-                        _ => {}
-                    }
-                });
-            }
-            "export_log" => {
-                let cfg = app.state::<ConfigState>().get();
-                let count = app.state::<OfficeWatchRegistry>().count();
-                let logs = app.state::<Arc<LogBuffer>>();
-                if let Ok(path) = export_diagnostics_file(app, &cfg.base_url, count, &logs) {
-                    let _ = app.opener().open_path(path.parent().unwrap_or(&path).to_string_lossy().to_string(), None::<&str>);
-                }
             }
             "quit" => app.exit(0),
             _ => {}
