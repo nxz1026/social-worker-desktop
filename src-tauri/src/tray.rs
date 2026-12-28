@@ -73,15 +73,11 @@ pub async fn check_for_update(app: &AppHandle, install_if_found: bool) -> Result
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_dash = MenuItem::with_id(app, "open_dash", "打开今日工作台", true, None::<&str>)?;
-    let open_cp = MenuItem::with_id(app, "open_cp", "打开 AI 助手", true, None::<&str>)?;
+    let open_dash = MenuItem::with_id(app, "open_dash", "打开工作台", true, None::<&str>)?;
     let toggle_pet = MenuItem::with_id(app, "toggle_pet", "显示 / 隐藏桌宠", true, None::<&str>)?;
-    let open_latest = MenuItem::with_id(app, "open_latest", "打开最新提醒", true, None::<&str>)?;
-    let open_cfg = MenuItem::with_id(app, "open_cfg", "服务器与同步设置", true, None::<&str>)?;
-    let check_upd = MenuItem::with_id(app, "check_upd", "检查更新", true, None::<&str>)?;
-    let export_log = MenuItem::with_id(app, "export_log", "导出诊断日志", true, None::<&str>)?;
+    let open_cfg = MenuItem::with_id(app, "open_cfg", "设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_dash, &open_cp, &toggle_pet, &open_latest, &open_cfg, &check_upd, &export_log, &quit])?;
+    let menu = Menu::with_items(app, &[&open_dash, &toggle_pet, &open_cfg, &quit])?;
 
     let tray_icon = tauri::include_image!("icons/tray-icon.png");
     TrayIconBuilder::new()
