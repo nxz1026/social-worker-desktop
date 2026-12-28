@@ -1,10 +1,11 @@
-# social-worker-desktop · 社工工作台桌面端（v0.6.7）
+# social-worker-desktop · 社工工作台桌面端（v0.6.11）
 
 面向一线社工的 **Windows 10/11 桌面客户端**（**Tauri 2** + Rust 原生宿主 + WebView2）。采用纯 **v7** 轻壳设计，在线加载 `social-worker` `/app/` 前端并通过 `window.SW_HOST` 注入本地原生能力。
 
-## 核心能力（v0.6.7）
+## 核心能力（v0.6.11）
 
-- **纯 v7 交付物 WPS 协同**（`sw_open_deliverable`）：一键用本地 WPS/Word/Excel 打开服务端资产；保存检测稳定后自动回传 `POST /api/v7/units/{unit_id}/deliverables/{key}/wps-sync`，携带 `expected_sha256` 乐观锁防止覆盖他人新版（冲突返回 `409` 并提示），回传后服务端自动加 `wps_edited` 精修锁。
+- **纯 v7 交付物 WPS 协同**（`sw_open_deliverable`）：一键用本地 WPS/Word/Excel 打开服务端资产；支持 `local_project_dir` + `activity_subdir`（经 `is_hard_blocked_path` 与 `effective_allowlist` 白名单校验，未授权安全回退缓存目录，杜绝多活动文件互覆盖）；保存稳定后自动回传 `wps-sync` 并打 `wps_edited` 精修锁。
+- **目录与交互优化**：`sw_reveal_in_explorer` 正确解析 `'downloads'` / `'desktop'` 别名；精简托盘与桌宠右键菜单（统一收口「打开工作台」「设置」）；桌宠窗口缩小约 30%（`168 × 162`）；自动更新增加 `AtomicBool` 防重入锁与下载开始日志。
 - **收件箱直传与本地导出**：支持 `sw_upload_to_inbox`（资源管理器右键「发送到社工工作台」或拖拽批量投喂活动收件箱）、`sw_export_unit_to_local_dir`（导出服务单元 `.zip` 并安全解压至本地目录）。
 - **受控本地磁盘协作**：默认白名单（桌面/下载 + 用户授权目录）内配合 AI 副驾查看目录/保存文件；硬拦截系统敏感目录与盘符根目录，禁止删除本地文件。见 [v05-本地磁盘受控协作实施方案.md](docs/v05-本地磁盘受控协作实施方案.md)。
 - **事件提醒与自动化运维**：轮询 `/sw-api/api/client/events/poll` 弹 Windows 系统通知；脱敏日志上报（已移除旧版 v1–v6 遗留命令与远程调试轮询）；Ed25519 签名无感自动更新（更新源 `https://shegong.me/sw-api/api/public/desktop/latest.json`）。
