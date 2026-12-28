@@ -55,6 +55,7 @@ pub async fn check_for_update(app: &AppHandle, install_if_found: bool) -> Result
                     .title("发现新版本，正在后台更新")
                     .body(format!("社工工作台 v{new_ver} 下载完成后将自动重启。"))
                     .show();
+                tel.enqueue("info", "updater", format!("开始下载新版本: v{new_ver}"), json!({ "version": new_ver }));
                 update
                     .download_and_install(|_, _| {}, || {})
                     .await
