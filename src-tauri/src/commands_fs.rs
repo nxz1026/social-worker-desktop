@@ -411,7 +411,7 @@ pub fn sw_reveal_in_explorer(
     if let Some(reason) = is_hard_blocked_path(trimmed) {
         return Err(reason);
     }
-    let p = PathBuf::from(trimmed);
+    let p = resolve_local_dir_input(&app, trimmed)?;
     if open_file.unwrap_or(false) {
         app.opener().open_path(p.to_string_lossy().to_string(), None::<&str>).map_err(|e| format!("打开文件失败: {e}"))?;
         return Ok(OkResult { ok: true });
