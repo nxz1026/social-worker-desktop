@@ -87,6 +87,7 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         syncUrl: String(o.syncUrl || ''),
         filename: String(o.filename || 'document.docx'),
         expectedSha256: String(o.expectedSha256 || ''),
+        localProjectDir: String(o.localProjectDir || ''),
         token: readToken()
       }});
     }},

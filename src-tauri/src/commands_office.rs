@@ -73,6 +73,7 @@ pub async fn sw_open_deliverable(
     sync_url: String,
     filename: String,
     expected_sha256: String,
+    local_project_dir: Option<String>,
     token: String,
 ) -> Result<OpenFileResult, String> {
     let cfg = cfg_state.get();
@@ -112,7 +113,14 @@ pub async fn sw_open_deliverable(
         Ok(b) => b,
         Err(e) => return Ok(OpenFileResult::err(format!("读取交付物内容失败: {e}"))),
     };
-    let local_path = workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename);
+    let custom_dir = local_project_dir.as_deref().unwrap_or("").trim();
+    let local_path = if !custom_dir.is_empty() {
+        let dir = std::path::PathBuf::from(custom_dir);
+        let _ = fs::create_dir_all(&dir);
+        dir.join(crate::office::sanitize_filename(&filename))
+    } else {
+        workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename)
+    };
     if let Err(e) = fs::write(&local_path, &bytes) {
         return Ok(OpenFileResult::err(format!("写入本地缓存失败: {e}")));
     }
