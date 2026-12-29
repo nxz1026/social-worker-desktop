@@ -70,6 +70,55 @@ impl ApprovedPathsState {
 
 pub const MAX_EXPORT_ZIP_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_DOWNLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_INBOX_BATCH_FILES: usize = 30;
+const SUPPORTED_INBOX_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "heic", "pdf", "docx", "doc", "xlsx", "xls", "mp3", "wav", "m4a",
+    "ogg", "txt", "md",
+];
+
+fn is_supported_inbox_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.starts_with("~$")
+        || lower_name.starts_with('.')
+        || lower_name == "thumbs.db"
+        || lower_name == ".ds_store"
+    {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    SUPPORTED_INBOX_EXTS.contains(&ext.as_str())
+}
+
+fn collect_inbox_files_recursive(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_inbox_files_recursive(&path, out, limit);
+        } else if file_type.is_file() && is_supported_inbox_file(&path) {
+            out.push(path);
+        }
+    }
+}
 
 /// 流式下载响应体并强制执行大小上限，防止恶意或异常大响应导致 OOM。
 pub async fn download_bytes_limited(
@@ -214,14 +263,32 @@ pub async fn sw_upload_to_inbox(
     let (read_ok, read_fail) = tokio::task::spawn_blocking(move || {
         let mut ok_list: Vec<(String, Vec<u8>)> = Vec::new();
         let mut fail_list: Vec<Value> = Vec::new();
+        let mut expanded: Vec<(String, PathBuf)> = Vec::new();
         for raw_path in allowed_inputs {
-            let p = Path::new(&raw_path);
-            if !p.is_file() {
-                fail_list.push(json!({ "path": raw_path, "reason": "本地文件不存在" }));
-                continue;
+            if expanded.len() >= MAX_INBOX_BATCH_FILES {
+                break;
             }
+            let p = Path::new(&raw_path);
+            if p.is_dir() {
+                let remaining = MAX_INBOX_BATCH_FILES - expanded.len();
+                let mut found = Vec::new();
+                collect_inbox_files_recursive(p, &mut found, remaining);
+                for f in found {
+                    if expanded.len() >= MAX_INBOX_BATCH_FILES {
+                        break;
+                    }
+                    expanded.push((f.to_string_lossy().to_string(), f));
+                }
+            } else if p.is_file() {
+                let pb = p.to_path_buf();
+                expanded.push((raw_path, pb));
+            } else {
+                fail_list.push(json!({ "path": raw_path, "reason": "本地文件不存在" }));
+            }
+        }
+        for (raw_path, p) in expanded {
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
-            match fs::read(p) {
+            match fs::read(&p) {
                 Ok(bytes) => ok_list.push((fname, bytes)),
                 Err(e) => fail_list.push(json!({ "path": raw_path, "reason": format!("读取失败: {e}") })),
             }

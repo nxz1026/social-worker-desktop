@@ -3,6 +3,10 @@
   WriteRegStr HKCU "Software\Classes\*\shell\SocialWorkerSendTo" "Icon" "$INSTDIR\${MAINBINARYNAME}.exe,0"
   WriteRegStr HKCU "Software\Classes\*\shell\SocialWorkerSendTo\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" --send-file "%1"'
 
+  WriteRegStr HKCU "Software\Classes\Directory\shell\SocialWorkerSendTo" "" "发送到社工工作台"
+  WriteRegStr HKCU "Software\Classes\Directory\shell\SocialWorkerSendTo" "Icon" "$INSTDIR\${MAINBINARYNAME}.exe,0"
+  WriteRegStr HKCU "Software\Classes\Directory\shell\SocialWorkerSendTo\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" --send-file "%1"'
+
   ; 清理 v0.6.3 及更早的中文名旧版安装，避免点击旧快捷方式导致反复更新回退与旧白底图标
   Delete "$DESKTOP\社工工作台.lnk"
   Delete "$SMPROGRAMS\社工工作台.lnk"
@@ -20,4 +24,5 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   DeleteRegKey HKCU "Software\Classes\*\shell\SocialWorkerSendTo"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\SocialWorkerSendTo"
 !macroend
