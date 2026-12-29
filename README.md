@@ -1,8 +1,10 @@
-# social-worker-desktop · 社工工作台桌面端（v0.6.11）
+# social-worker-desktop · 社工工作台桌面端（v0.6.12）
 
 面向一线社工的 **Windows 10/11 桌面客户端**（**Tauri 2** + Rust 原生宿主 + WebView2）。采用纯 **v7** 轻壳设计，在线加载 `social-worker` `/app/` 前端并通过 `window.SW_HOST` 注入本地原生能力。
 
-## 核心能力（v0.6.11）
+## 核心能力（v0.6.12）
+
+- **安全与稳定性加固（v0.6.12）**：按窗口拆分最小权限（`main` / `pet` / `settings`）并移除通配 `https://*/**`，启用非空 CSP；路径硬拦截覆盖 `\\?\UNC\` / UNC / `\\.\` / 相对盘符并做 `canonicalize` 防符号链接逃逸；删除 `cmd /C start` 回退并限制安全文档扩展名白名单；共享 `reqwest` 仅允许同源重定向防 `x-token` 泄露；修复 `auto_sync_silent` 开关未生效与低运行时长 `Instant` panic；同步磁盘 I/O 迁至 `spawn_blocking`，遥测日志递归脱敏并丢弃非重试 4xx。
 
 - **纯 v7 交付物 WPS 协同**（`sw_open_deliverable`）：一键用本地 WPS/Word/Excel 打开服务端资产；支持 `local_project_dir` + `activity_subdir`（经 `is_hard_blocked_path` 与 `effective_allowlist` 白名单校验，未授权安全回退缓存目录，杜绝多活动文件互覆盖）；保存稳定后自动回传 `wps-sync` 并打 `wps_edited` 精修锁。
 - **目录与交互优化**：`sw_reveal_in_explorer` 正确解析 `'downloads'` / `'desktop'` 别名；精简托盘与桌宠右键菜单（统一收口「打开工作台」「设置」）；桌宠窗口缩小约 30%（`168 × 162`）；自动更新增加 `AtomicBool` 防重入锁与下载开始日志。
