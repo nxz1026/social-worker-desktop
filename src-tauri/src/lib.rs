@@ -5,11 +5,8 @@ mod commands_office;
 mod config;
 mod diagnostics;
 mod office;
-mod pet;
 mod telemetry;
 mod tray;
-
-pub use pet::emit_pet_state;
 
 use commands_fs::ApprovedPathsState;
 use commands_office::PendingFilesState;
@@ -179,7 +176,6 @@ fn sw_set_server_config(
     cfg_state: State<'_, ConfigState>,
     tel: State<'_, Arc<TelemetryState>>,
     base_url: Option<String>,
-    auto_sync_prompt: Option<bool>,
     auto_sync_silent: Option<bool>,
 ) -> Result<AppConfig, String> {
     let mut next = cfg_state.get();
@@ -187,9 +183,6 @@ fn sw_set_server_config(
     let old_base = next.base_url.clone();
     if let Some(raw_url) = base_url {
         next.base_url = validate_base_url(&raw_url)?;
-    }
-    if let Some(flag) = auto_sync_prompt {
-        next.auto_sync_prompt = flag;
     }
     if let Some(flag) = auto_sync_silent {
         next.auto_sync_silent = flag;
@@ -356,11 +349,7 @@ pub fn run() {
                 app.state::<Arc<LogBuffer>>()
                     .push("[warn/tray] 系统托盘初始化失败，关闭主窗口将直接退出");
             }
-            if init_cfg.show_pet {
-                let _ = pet::ensure_pet_window(app.handle());
-            }
             telemetry::spawn_telemetry_loops(app.handle().clone());
-            office::spawn_edit_state_loop(app.handle().clone());
 
             let app_upd = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -370,34 +359,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|win, ev| {
-            if win.label() == "pet" {
-                match ev {
-                    WindowEvent::Focused(false) => {
-                        let _ = win.emit("sw-host:pet-blur", json!({}));
-                    }
-                    WindowEvent::DragDrop(tauri::DragDropEvent::Enter { .. }) => {
-                        emit_pet_state(win.app_handle(), "thinking", "松手就帮你收好材料～");
-                    }
-                    WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                        let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).filter(|s| !s.is_empty()).collect();
-                        if !strs.is_empty() {
-                            let app = win.app_handle();
-                            let approved = app.state::<ApprovedPathsState>();
-                            for s in &strs {
-                                approved.approve(s);
-                            }
-                            {
-                                let pending = app.state::<PendingFilesState>();
-                                pending.0.lock().unwrap_or_else(|e| e.into_inner()).extend(strs.clone());
-                            }
-                            show_main_and_hash(app, None);
-                            let _ = app.emit_to("main", "sw-host:external-files", json!({ "paths": strs }));
-                            emit_pet_state(app, "celebrate", "收到材料啦，快去归档吧 ✨");
-                        }
-                    }
-                    _ => {}
-                }
-            } else if win.label() == "main" {
+            if win.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = ev {
                     if !TRAY_READY.load(Ordering::SeqCst) {
                         return;
@@ -427,8 +389,6 @@ pub fn run() {
             sw_notify,
             sw_export_diagnostics,
             commands_office::sw_open_deliverable,
-            commands_office::sw_open_print_pdf,
-            commands_office::sw_get_active_edits,
             commands_office::sw_peek_pending_files,
             commands_office::sw_clear_pending_files,
             commands_fs::sw_upload_to_inbox,
@@ -438,11 +398,6 @@ pub fn run() {
             commands_fs::sw_save_file_to_local,
             commands_fs::sw_authorize_local_dir,
             commands_fs::sw_reveal_in_explorer,
-            pet::sw_pet_start_drag,
-            pet::sw_pet_set_visible,
-            pet::sw_pet_set_state,
-            pet::sw_pet_open_main,
-            pet::sw_pet_quit,
         ])
         .run(tauri::generate_context!())
         .expect("启动社工工作台桌面客户端失败");

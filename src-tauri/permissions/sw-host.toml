@@ -12,8 +12,6 @@ commands.allow = [
   "sw_open_settings",
   "sw_navigate_main",
   "sw_open_deliverable",
-  "sw_open_print_pdf",
-  "sw_get_active_edits",
   "sw_upload_to_inbox",
   "sw_export_unit_to_local_dir",
   "sw_peek_pending_files",
@@ -24,24 +22,7 @@ commands.allow = [
   "sw_save_file_to_local",
   "sw_authorize_local_dir",
   "sw_reveal_in_explorer",
-  "sw_export_diagnostics",
-  "sw_pet_start_drag",
-  "sw_pet_set_visible",
-  "sw_pet_set_state",
-  "sw_pet_open_main",
-  "sw_pet_quit"
-]
-
-[[permission]]
-identifier = "allow-sw-pet"
-description = "Minimal permissions for the pet window"
-commands.allow = [
-  "sw_pet_start_drag",
-  "sw_pet_set_visible",
-  "sw_pet_set_state",
-  "sw_pet_open_main",
-  "sw_pet_quit",
-  "sw_open_settings"
+  "sw_export_diagnostics"
 ]
 
 [[permission]]
@@ -54,7 +35,6 @@ commands.allow = [
   "sw_check_update",
   "sw_open_devtools",
   "sw_export_diagnostics",
-  "sw_pet_set_visible",
   "sw_navigate_main",
   "sw_reveal_in_explorer"
 ]

@@ -51,28 +51,6 @@ struct DeliverableConflictPayload {
     message: String,
 }
 
-#[derive(Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActiveEdit {
-    pub watch_id: String,
-    pub project: String,
-    pub activity: String,
-    pub rel_path: String,
-    pub filename: String,
-    pub locked: bool,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FileModifiedPayload {
-    watch_id: String,
-    filename: String,
-    project: String,
-    activity: String,
-    rel_path: String,
-    local_path: String,
-}
-
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AutoSyncedPayload {
@@ -199,35 +177,6 @@ impl OfficeWatchRegistry {
         self.upload_locks.lock().unwrap_or_else(|e| e.into_inner()).remove(watch_id);
     }
 
-    pub fn active_edits(&self) -> Vec<ActiveEdit> {
-        let snapshot: Vec<(ActiveEdit, PathBuf)> = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|e| {
-                (
-                    ActiveEdit {
-                        watch_id: e.watch_id.clone(),
-                        project: e.project.clone(),
-                        activity: e.activity.clone(),
-                        rel_path: e.rel_path.clone(),
-                        filename: e.filename.clone(),
-                        locked: false,
-                    },
-                    e.local_path.clone(),
-                )
-            })
-            .collect();
-        snapshot
-            .into_iter()
-            .map(|(mut item, path)| {
-                item.locked = is_file_locked(&path);
-                item
-            })
-            .collect()
-    }
-
     pub fn register(
         &self,
         app: AppHandle,
@@ -342,7 +291,6 @@ impl OfficeWatchRegistry {
                                 backup_path: None,
                                 backup_reused: false,
                             });
-                            crate::emit_pet_state(&app_c, "celebrate", "WPS 刚帮你存好新版本 ✨");
                             return;
                         }
                         Err(err) if err.is_conflict => {
@@ -361,7 +309,6 @@ impl OfficeWatchRegistry {
                                 rel_path: cur.rel_path.clone(),
                                 message: err.message,
                             });
-                            crate::emit_pet_state(&app_c, "rescue", "检测到冲突，已帮你保护原文件");
                             return;
                         }
                         Err(err) => {
@@ -374,18 +321,6 @@ impl OfficeWatchRegistry {
                                 .show();
                         }
                     }
-                }
-
-                // 降级或关闭静默同步时弹手动横幅
-                if cfg.auto_sync_prompt {
-                    let _ = app_c.emit_to("main", "sw-host:file-modified", FileModifiedPayload {
-                        watch_id: cur.watch_id.clone(),
-                        filename: cur.filename.clone(),
-                        project: cur.project.clone(),
-                        activity: cur.activity.clone(),
-                        rel_path: cur.rel_path.clone(),
-                        local_path: cur.local_path.to_string_lossy().to_string(),
-                    });
                 }
             });
         })
@@ -438,20 +373,6 @@ impl OfficeWatchRegistry {
         }
         Ok(())
     }
-}
-
-pub fn spawn_edit_state_loop(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut last: Vec<ActiveEdit> = Vec::new();
-        loop {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let cur = app.state::<OfficeWatchRegistry>().active_edits();
-            if cur != last {
-                last = cur.clone();
-                let _ = app.emit_to("main", "sw-host:edit-state", json!({ "edits": cur }));
-            }
-        }
-    });
 }
 
 pub async fn upload_entry_bytes(

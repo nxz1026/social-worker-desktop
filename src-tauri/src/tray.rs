@@ -1,5 +1,4 @@
 use crate::config::ConfigState;
-use crate::pet::ensure_pet_window;
 use crate::telemetry::TelemetryState;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,10 +118,9 @@ pub async fn check_for_update(app: &AppHandle, install_if_found: bool) -> Result
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_dash = MenuItem::with_id(app, "open_dash", "打开工作台", true, None::<&str>)?;
-    let toggle_pet = MenuItem::with_id(app, "toggle_pet", "显示 / 隐藏桌宠", true, None::<&str>)?;
     let open_cfg = MenuItem::with_id(app, "open_cfg", "设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_dash, &toggle_pet, &open_cfg, &quit])?;
+    let menu = Menu::with_items(app, &[&open_dash, &open_cfg, &quit])?;
 
     let tray_icon = tauri::include_image!("icons/tray-icon.png");
     TrayIconBuilder::new()
@@ -131,21 +129,6 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .icon(tray_icon)
         .on_menu_event(|app, ev| match ev.id.as_ref() {
             "open_dash" => show_main_and_hash(app, Some("#/dashboard")),
-            "toggle_pet" => {
-                let app_c = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let cfg_state = app_c.state::<ConfigState>();
-                    let next = cfg_state
-                        .update(|c| c.show_pet = !c.show_pet)
-                        .map(|c| c.show_pet)
-                        .unwrap_or(false);
-                    if next {
-                        let _ = ensure_pet_window(&app_c);
-                    } else if let Some(win) = app_c.get_webview_window("pet") {
-                        let _ = win.hide();
-                    }
-                });
-            }
             "open_cfg" => {
                 let app_c = app.clone();
                 tauri::async_runtime::spawn(async move {

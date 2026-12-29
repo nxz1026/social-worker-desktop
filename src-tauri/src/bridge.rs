@@ -127,17 +127,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
         force: Boolean(o.force)
       }});
     }},
-    openPrintPdf: function (opts) {{
-      var o = opts || {{}};
-      return invoke('sw_open_print_pdf', {{
-        url: String(o.url || ''),
-        filename: String(o.filename || 'print.pdf'),
-        token: readToken()
-      }});
-    }},
-    getActiveEdits: function () {{
-      return invoke('sw_get_active_edits');
-    }},
     peekPendingFiles: function () {{
       return invoke('sw_peek_pending_files');
     }},
@@ -166,7 +155,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
       var o = opts || {{}};
       return invoke('sw_set_server_config', {{
         baseUrl: o.baseUrl !== undefined ? String(o.baseUrl) : null,
-        autoSyncPrompt: o.autoSyncPrompt !== undefined ? Boolean(o.autoSyncPrompt) : null,
         autoSyncSilent: o.autoSyncSilent !== undefined ? Boolean(o.autoSyncSilent) : null
       }});
     }},
@@ -175,17 +163,6 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
     }},
     checkUpdate: function () {{
       return invoke('sw_check_update');
-    }},
-    setPetState: function (state, message) {{
-      return invoke('sw_pet_set_state', {{
-        state: String(state || 'idle'),
-        message: message ? String(message) : ''
-      }});
-    }},
-    setPetVisible: function (visible) {{
-      return invoke('sw_pet_set_visible', {{
-        visible: Boolean(visible)
-      }});
     }},
     capabilities: ['local_fs', 'wps_sync', 'feishu_events', 'v7_deliverables'],
     listLocalDir: function (opts) {{
@@ -222,10 +199,8 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
   function bindEvents() {{
     if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {{
       var evNames = [
-        'sw-host:file-modified',
         'sw-host:file-auto-synced',
         'sw-host:deliverable-conflict',
-        'sw-host:edit-state',
         'sw-host:external-files',
         'sw-host:desktop-event'
       ];

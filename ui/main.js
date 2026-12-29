@@ -46,7 +46,6 @@
       var base = String(cfg.baseUrl || 'https://shegong.me').replace(/\/+$/, '');
       hintEl.textContent = '服务端地址：' + base;
 
-      var startedAt = Date.now();
       try {
         var probe = await invoke('sw_probe_server');
         if (!probe || !probe.ok) {
@@ -55,10 +54,6 @@
         var targetBase = String(probe.baseUrl || base).replace(/\/+$/, '');
         hintEl.textContent = '服务端地址：' + targetBase;
         statusEl.textContent = '连接成功，正在打开工作台…';
-        var waitMs = Math.max(0, 1200 - (Date.now() - startedAt));
-        if (waitMs > 0) {
-          await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
-        }
         location.replace(targetBase + '/app/#/dashboard');
       } catch (err) {
         loadingBar.classList.add('hidden');
@@ -93,7 +88,6 @@
     if (!form) return;
     var baseInput = document.getElementById('baseUrl');
     var autoSyncSilentInput = document.getElementById('autoSyncSilent');
-    var autoSyncInput = document.getElementById('autoSyncPrompt');
     var msgBox = document.getElementById('msgBox');
     var btnExport = document.getElementById('btnExportLogs');
     var btnDevtools = document.getElementById('btnOpenDevtools');
@@ -103,7 +97,6 @@
       var cfg = await invoke('sw_get_server_config');
       baseInput.value = cfg.baseUrl || 'https://shegong.me';
       if (autoSyncSilentInput) autoSyncSilentInput.checked = cfg.autoSyncSilent !== false;
-      autoSyncInput.checked = cfg.autoSyncPrompt !== false;
     } catch (e) {
       showMsg(msgBox, '读取配置失败：' + errMsg(e, '未知错误'), 'err');
     }
@@ -113,7 +106,6 @@
       try {
         var r = await invoke('sw_set_server_config', {
           baseUrl: baseInput.value.trim(),
-          autoSyncPrompt: !!autoSyncInput.checked,
           autoSyncSilent: autoSyncSilentInput ? !!autoSyncSilentInput.checked : true,
         });
         showMsg(msgBox, '已保存设置（服务器：' + r.baseUrl + '）', 'ok');

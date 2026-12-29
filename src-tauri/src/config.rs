@@ -17,11 +17,9 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
     pub base_url: String,
-    #[serde(default = "default_true")]
-    pub auto_sync_prompt: bool,
     #[serde(default = "default_true")]
     pub auto_sync_silent: bool,
     #[serde(default = "default_client_id")]
@@ -30,8 +28,6 @@ pub struct AppConfig {
     pub auto_upload_logs: bool,
     #[serde(default)]
     pub tray_close_hint_shown: bool,
-    #[serde(default = "default_true")]
-    pub show_pet: bool,
     #[serde(default)]
     pub authorized_dirs: Vec<String>,
 }
@@ -40,12 +36,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             base_url: DEFAULT_BASE_URL.to_string(),
-            auto_sync_prompt: true,
             auto_sync_silent: true,
             client_id: default_client_id(),
             auto_upload_logs: true,
             tray_close_hint_shown: false,
-            show_pet: true,
             authorized_dirs: Vec::new(),
         }
     }

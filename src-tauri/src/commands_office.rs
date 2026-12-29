@@ -3,7 +3,7 @@ use crate::config::{
     effective_allowlist, is_hard_blocked_path, is_path_in_allowlist, verify_url_origin, ConfigState,
 };
 use crate::diagnostics::LogBuffer;
-use crate::office::{sanitize_subdir, sha256_hex, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
+use crate::office::{sanitize_subdir, sha256_hex, workspace_file_path, OfficeWatchRegistry, WatchEntry};
 use crate::telemetry::TelemetryState;
 use crate::{encode_path_segment, resolve_api_url, verify_caller_origin, HttpClientState, OkResult};
 use serde::Serialize;
@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, State, Webview};
+use tauri::{AppHandle, State, Webview};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct PendingFilesState(pub Mutex<Vec<String>>);
@@ -207,68 +207,6 @@ pub async fn sw_open_deliverable(
         }
     };
     Ok(OpenFileResult { ok: true, watch_id: watch_id_out, local_path: Some(local_path.to_string_lossy().to_string()), message: None })
-}
-
-#[tauri::command]
-pub async fn sw_open_print_pdf(
-    app: AppHandle,
-    webview: Webview,
-    cfg_state: State<'_, ConfigState>,
-    http: State<'_, HttpClientState>,
-    tel: State<'_, Arc<TelemetryState>>,
-    url: String,
-    filename: String,
-    token: String,
-) -> Result<OpenFileResult, String> {
-    let cfg = cfg_state.get();
-    if let Err(err) = verify_caller_origin(&webview, &cfg.base_url) {
-        return Ok(OpenFileResult::err(err));
-    }
-    let full_url = resolve_api_url(&cfg.base_url, Some(&url), "");
-    if let Err(err) = verify_url_origin(&full_url, &cfg.base_url) {
-        return Ok(OpenFileResult::err(err));
-    }
-    let mut req = http.0.get(&full_url).timeout(Duration::from_secs(90));
-    if !token.trim().is_empty() {
-        req = req.header("x-token", token.trim());
-    }
-    let resp = req.send().await.map_err(|e| format!("转换/下载 PDF 失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Ok(OpenFileResult::err(format!("转换 PDF 失败（HTTP {}）", resp.status().as_u16())));
-    }
-    let bytes = match download_bytes_limited(resp, MAX_DOWNLOAD_FILE_BYTES, "PDF").await {
-        Ok(b) => b,
-        Err(e) => return Ok(OpenFileResult::err(e)),
-    };
-    let stem_safe = crate::office::sanitize_filename(&filename);
-    let unique_name = format!(
-        "{}-{}.pdf",
-        stem_safe.strip_suffix(".pdf").or_else(|| stem_safe.strip_suffix(".PDF")).unwrap_or(&stem_safe),
-        chrono::Utc::now().timestamp_millis()
-    );
-    let local_path = workspace_file_path(&app, "print", "pdf", "cache", &unique_name);
-    let local_path_c = local_path.clone();
-    tokio::task::spawn_blocking(move || fs::write(&local_path_c, &bytes))
-        .await
-        .map_err(|e| format!("保存 PDF 任务失败: {e}"))?
-        .map_err(|e| format!("保存 PDF 失败: {e}"))?;
-    if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
-        return Ok(OpenFileResult::err(msg));
-    }
-    Ok(OpenFileResult { ok: true, watch_id: None, local_path: Some(local_path.to_string_lossy().to_string()), message: None })
-}
-
-#[tauri::command]
-pub async fn sw_get_active_edits(
-    app: AppHandle,
-    webview: Webview,
-    cfg_state: State<'_, ConfigState>,
-) -> Result<Vec<ActiveEdit>, String> {
-    verify_caller_origin(&webview, &cfg_state.get().base_url)?;
-    let app_c = app.clone();
-    tokio::task::spawn_blocking(move || app_c.state::<OfficeWatchRegistry>().active_edits())
-        .await
-        .map_err(|e| format!("读取活跃编辑状态失败: {e}"))
 }
 
 #[tauri::command]
