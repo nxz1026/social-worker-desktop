@@ -16,30 +16,88 @@ use tauri::{AppHandle, Manager, State, Webview};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-/// 记录经由原生文件对话框或 `--send-file` 显式授权读取的本机文件路径（规范化小写键）。
-pub struct ApprovedPathsState(Mutex<HashSet<String>>);
+/// 记录经由原生文件对话框或 `--send-file` 显式授权读取的本机文件路径及目录（规范化小写键）。
+pub struct ApprovedPathsState {
+    files: Mutex<HashSet<String>>,
+    dirs: Mutex<Vec<String>>,
+}
 
 impl ApprovedPathsState {
     pub fn from_paths(paths: &[String]) -> Self {
-        let set: HashSet<String> = paths
-            .iter()
-            .map(|p| normalize_dir_key(p))
-            .filter(|s| !s.is_empty())
-            .collect();
-        Self(Mutex::new(set))
+        let mut files = HashSet::new();
+        let mut dirs = Vec::new();
+        for p in paths {
+            let key = normalize_dir_key(p);
+            if key.is_empty() {
+                continue;
+            }
+            if Path::new(p).is_dir() {
+                dirs.push(p.clone());
+            } else {
+                files.insert(key);
+            }
+        }
+        Self {
+            files: Mutex::new(files),
+            dirs: Mutex::new(dirs),
+        }
     }
 
     pub fn approve(&self, path: &str) {
         let key = normalize_dir_key(path);
-        if !key.is_empty() {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        if key.is_empty() {
+            return;
+        }
+        if Path::new(path).is_dir() {
+            let mut guard = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|d| normalize_dir_key(d) == key) {
+                guard.push(path.to_string());
+            }
+        } else {
+            self.files.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
         }
     }
 
     pub fn contains(&self, path: &str) -> bool {
         let key = normalize_dir_key(path);
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+        if self.files.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            return true;
+        }
+        let dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        !dirs.is_empty() && is_path_in_allowlist(path, &dirs)
     }
+}
+
+pub const MAX_EXPORT_ZIP_BYTES: u64 = 500 * 1024 * 1024;
+pub const MAX_DOWNLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// 流式下载响应体并强制执行大小上限，防止恶意或异常大响应导致 OOM。
+pub async fn download_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(format!("{label}体积超过上限（{len} > {max_bytes} 字节），已中止下载"));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|l| l.min(max_bytes).min(8 * 1024 * 1024) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取{label}内容失败: {e}"))?
+    {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(format!("{label}体积超过上限（{max_bytes} 字节），已中止下载"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 #[derive(Serialize)]
@@ -103,19 +161,6 @@ fn check_allowlisted_dir(app: &AppHandle, cfg: &AppConfig, dest_dir: &str) -> Re
     Ok(Ok(dir))
 }
 
-fn sanitize_local_filename(raw: &str) -> String {
-    let base = raw.trim().replace(['\\', '/'], "_");
-    let cleaned: String = base
-        .chars()
-        .map(|c| match c {
-            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() { "未命名文件".to_string() } else { trimmed.to_string() }
-}
-
 fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
     let candidate = dir.join(filename);
     if !candidate.exists() {
@@ -157,27 +202,41 @@ pub async fn sw_upload_to_inbox(
     let resolved_url = resolve_api_url(&cfg.base_url, inbox_url.as_deref(), &fallback);
     verify_url_origin(&resolved_url, &cfg.base_url)?;
 
-    let mut form = Form::new().text("auto_apply", if auto_apply.unwrap_or(true) { "true" } else { "false" });
-    let mut uploaded_files: Vec<String> = Vec::new();
+    let mut allowed_inputs: Vec<String> = Vec::new();
     let mut failed_files: Vec<Value> = Vec::new();
     for raw_path in local_paths {
         if let Err(reason) = verify_readable_local_path(&app, &cfg, &approved, &raw_path) {
             failed_files.push(json!({ "path": raw_path, "reason": reason }));
             continue;
         }
-        let p = Path::new(&raw_path);
-        if !p.is_file() {
-            failed_files.push(json!({ "path": raw_path, "reason": "本地文件不存在" }));
-            continue;
-        }
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
-        match fs::read(p) {
-            Ok(bytes) => {
-                form = form.part("files", Part::bytes(bytes).file_name(fname.clone()));
-                uploaded_files.push(fname);
+        allowed_inputs.push(raw_path);
+    }
+    let (read_ok, read_fail) = tokio::task::spawn_blocking(move || {
+        let mut ok_list: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut fail_list: Vec<Value> = Vec::new();
+        for raw_path in allowed_inputs {
+            let p = Path::new(&raw_path);
+            if !p.is_file() {
+                fail_list.push(json!({ "path": raw_path, "reason": "本地文件不存在" }));
+                continue;
             }
-            Err(e) => failed_files.push(json!({ "path": raw_path, "reason": format!("读取失败: {e}") })),
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
+            match fs::read(p) {
+                Ok(bytes) => ok_list.push((fname, bytes)),
+                Err(e) => fail_list.push(json!({ "path": raw_path, "reason": format!("读取失败: {e}") })),
+            }
         }
+        (ok_list, fail_list)
+    })
+    .await
+    .map_err(|e| format!("读取本地文件任务失败: {e}"))?;
+    failed_files.extend(read_fail);
+
+    let mut form = Form::new().text("auto_apply", if auto_apply.unwrap_or(true) { "true" } else { "false" });
+    let mut uploaded_files: Vec<String> = Vec::new();
+    for (fname, bytes) in read_ok {
+        form = form.part("files", Part::bytes(bytes).file_name(fname.clone()));
+        uploaded_files.push(fname);
     }
     if uploaded_files.is_empty() {
         return Ok(json!({ "ok": false, "count": 0, "uploadedFiles": [], "failedFiles": failed_files, "message": "没有可上传的有效本地文件" }));
@@ -226,9 +285,14 @@ pub async fn sw_export_unit_to_local_dir(
     if !resp.status().is_success() {
         return Err(format!("下载归档包失败（HTTP {}）", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("读取归档包失败: {e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
-    let extracted = archive::extract_zip_safely(&bytes, &dir)?;
+    let bytes = download_bytes_limited(resp, MAX_EXPORT_ZIP_BYTES, "归档包").await?;
+    let dir_c = dir.clone();
+    let extracted = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        fs::create_dir_all(&dir_c).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        archive::extract_zip_safely(&bytes, &dir_c)
+    })
+    .await
+    .map_err(|e| format!("解压任务异常: {e}"))??;
     Ok(json!({ "ok": true, "dir": dir.to_string_lossy().to_string(), "extractedFiles": extracted }))
 }
 
@@ -268,7 +332,7 @@ pub async fn sw_pick_files(
 }
 
 #[tauri::command]
-pub fn sw_list_local_dir(
+pub async fn sw_list_local_dir(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
@@ -290,39 +354,44 @@ pub fn sw_list_local_dir(
         }
     };
     let resolved_str = resolved.to_string_lossy().to_string();
-    if !resolved.is_dir() {
-        return Err(format!("本机目录不存在：{resolved_str}"));
-    }
-    let mut entries = Vec::new();
-    for item in fs::read_dir(&resolved).map_err(|e| format!("读取目录失败: {e}"))?.flatten().take(120) {
-        let path = item.path();
-        let meta = item.metadata().ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size = if is_dir { 0 } else { meta.as_ref().map(|m| m.len()).unwrap_or(0) };
-        let modified_ts = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        entries.push(json!({
-            "name": item.file_name().to_string_lossy().to_string(),
-            "isDir": is_dir,
-            "size": size,
-            "modifiedTs": modified_ts,
-            "fullPath": path.to_string_lossy().to_string()
-        }));
-    }
-    entries.sort_by(|a, b| {
-        let da = a.get("isDir").and_then(|v| v.as_bool()).unwrap_or(false);
-        let db = b.get("isDir").and_then(|v| v.as_bool()).unwrap_or(false);
-        db.cmp(&da).then_with(|| {
-            let ta = a.get("modifiedTs").and_then(|v| v.as_u64()).unwrap_or(0);
-            let tb = b.get("modifiedTs").and_then(|v| v.as_u64()).unwrap_or(0);
-            tb.cmp(&ta)
-        })
-    });
-    entries.truncate(100);
+    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+        if !resolved.is_dir() {
+            return Err(format!("本机目录不存在：{}", resolved.to_string_lossy()));
+        }
+        let mut items = Vec::new();
+        for item in fs::read_dir(&resolved).map_err(|e| format!("读取目录失败: {e}"))?.flatten().take(2000) {
+            let path = item.path();
+            let meta = item.metadata().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = if is_dir { 0 } else { meta.as_ref().map(|m| m.len()).unwrap_or(0) };
+            let modified_ts = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            items.push(json!({
+                "name": item.file_name().to_string_lossy().to_string(),
+                "isDir": is_dir,
+                "size": size,
+                "modifiedTs": modified_ts,
+                "fullPath": path.to_string_lossy().to_string()
+            }));
+        }
+        items.sort_by(|a, b| {
+            let da = a.get("isDir").and_then(|v| v.as_bool()).unwrap_or(false);
+            let db = b.get("isDir").and_then(|v| v.as_bool()).unwrap_or(false);
+            db.cmp(&da).then_with(|| {
+                let ta = a.get("modifiedTs").and_then(|v| v.as_u64()).unwrap_or(0);
+                let tb = b.get("modifiedTs").and_then(|v| v.as_u64()).unwrap_or(0);
+                tb.cmp(&ta)
+            })
+        });
+        items.truncate(100);
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("扫描目录任务失败: {e}"))??;
     Ok(json!({ "ok": true, "dir": resolved_str, "entries": entries }))
 }
 
@@ -355,13 +424,21 @@ pub async fn sw_save_file_to_local(
     if !resp.status().is_success() {
         return Err(format!("下载失败（HTTP {}）", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("读取文件内容失败: {e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建目标文件夹失败: {e}"))?;
-    let safe_name = sanitize_local_filename(&filename);
-    let target = unique_dest_path(&dir, &safe_name);
-    fs::write(&target, &bytes).map_err(|e| format!("写入本地文件失败: {e}"))?;
-    let final_name = target.file_name().and_then(|s| s.to_str()).unwrap_or(&safe_name).to_string();
-    Ok(json!({ "ok": true, "savedPath": target.to_string_lossy().to_string(), "dir": dir.to_string_lossy().to_string(), "filename": final_name, "size": bytes.len() }))
+    let bytes = download_bytes_limited(resp, MAX_DOWNLOAD_FILE_BYTES, "文件").await?;
+    let bytes_len = bytes.len();
+    let safe_name = crate::office::sanitize_filename(&filename);
+    let safe_name_c = safe_name.clone();
+    let dir_c = dir.clone();
+    let (saved_path, final_name) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+        fs::create_dir_all(&dir_c).map_err(|e| format!("创建目标文件夹失败: {e}"))?;
+        let target = unique_dest_path(&dir_c, &safe_name_c);
+        fs::write(&target, &bytes).map_err(|e| format!("写入本地文件失败: {e}"))?;
+        let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or(&safe_name_c).to_string();
+        Ok((target.to_string_lossy().to_string(), fname))
+    })
+    .await
+    .map_err(|e| format!("写入文件任务失败: {e}"))??;
+    Ok(json!({ "ok": true, "savedPath": saved_path, "dir": dir.to_string_lossy().to_string(), "filename": final_name, "size": bytes_len }))
 }
 
 #[tauri::command]
@@ -371,9 +448,11 @@ pub async fn sw_authorize_local_dir(
     cfg_state: State<'_, ConfigState>,
     dir_path: String,
 ) -> Result<Value, String> {
-    let mut cfg = cfg_state.get();
-    verify_caller_origin(&webview, &cfg.base_url)?;
+    verify_caller_origin(&webview, &cfg_state.get().base_url)?;
     let resolved = resolve_local_dir_input(&app, &dir_path)?;
+    if !resolved.is_absolute() || !resolved.is_dir() {
+        return Err("请指定已存在的绝对目录路径".to_string());
+    }
     let resolved_str = resolved.to_string_lossy().to_string();
     if let Some(reason) = is_hard_blocked_path(&resolved_str) {
         return Err(reason);
@@ -387,14 +466,15 @@ pub async fn sw_authorize_local_dir(
     .await
     .map_err(|e| format!("弹出授权确认框失败: {e}"))?;
     if !confirmed {
-        return Ok(json!({ "ok": false, "cancelled": true, "authorizedDirs": cfg.authorized_dirs }));
+        return Ok(json!({ "ok": false, "cancelled": true, "authorizedDirs": cfg_state.get().authorized_dirs }));
     }
     let key = normalize_dir_key(&resolved_str);
-    if !cfg.authorized_dirs.iter().any(|d| normalize_dir_key(d) == key) {
-        cfg.authorized_dirs.push(resolved_str);
-        cfg = cfg_state.save(cfg)?;
-    }
-    Ok(json!({ "ok": true, "authorizedDirs": cfg.authorized_dirs }))
+    let saved = cfg_state.update(|cfg| {
+        if !cfg.authorized_dirs.iter().any(|d| normalize_dir_key(d) == key) {
+            cfg.authorized_dirs.push(resolved_str.clone());
+        }
+    })?;
+    Ok(json!({ "ok": true, "authorizedDirs": saved.authorized_dirs }))
 }
 
 #[tauri::command]
@@ -402,18 +482,20 @@ pub fn sw_reveal_in_explorer(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
+    approved: State<'_, ApprovedPathsState>,
     path: String,
     open_file: Option<bool>,
 ) -> Result<OkResult, String> {
     let cfg = cfg_state.get();
     verify_caller_origin(&webview, &cfg.base_url)?;
-    let trimmed = path.trim();
-    if let Some(reason) = is_hard_blocked_path(trimmed) {
-        return Err(reason);
-    }
-    let p = resolve_local_dir_input(&app, trimmed)?;
+    let p = resolve_local_dir_input(&app, path.trim())?;
+    let p_str = p.to_string_lossy().to_string();
+    verify_readable_local_path(&app, &cfg, &approved, &p_str)?;
     if open_file.unwrap_or(false) {
-        app.opener().open_path(p.to_string_lossy().to_string(), None::<&str>).map_err(|e| format!("打开文件失败: {e}"))?;
+        if !crate::commands_office::is_safe_open_extension(&p) {
+            return Err("出于安全考虑，不允许直接打开该类型的本地文件。".to_string());
+        }
+        app.opener().open_path(p_str, None::<&str>).map_err(|e| format!("打开文件失败: {e}"))?;
         return Ok(OkResult { ok: true });
     }
     #[cfg(target_os = "windows")]

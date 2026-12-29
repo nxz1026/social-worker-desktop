@@ -11,6 +11,10 @@
     return Promise.reject(new Error('桌面宿主接口未就绪'));
   }
 
+  function errMsg(err, fallback) {
+    return typeof err === 'string' ? err : (err && err.message) || fallback;
+  }
+
   function showMsg(el, text, kind) {
     if (!el) return;
     el.textContent = text;
@@ -59,7 +63,7 @@
       } catch (err) {
         loadingBar.classList.add('hidden');
         errorActions.classList.remove('hidden');
-        statusEl.textContent = (err && err.message) || '暂时连不上服务器，请检查网络或确认服务器地址是否正确。';
+        statusEl.textContent = errMsg(err, '暂时连不上服务器，请检查网络或确认服务器地址是否正确。');
       }
     }
 
@@ -76,7 +80,7 @@
           ? '诊断日志已导出：' + r.localLogPath
           : '诊断日志已导出';
       } catch (err) {
-        statusEl.textContent = '导出失败：' + (err.message || err);
+        statusEl.textContent = '导出失败：' + errMsg(err, '未知错误');
       }
     };
 
@@ -101,7 +105,7 @@
       if (autoSyncSilentInput) autoSyncSilentInput.checked = cfg.autoSyncSilent !== false;
       autoSyncInput.checked = cfg.autoSyncPrompt !== false;
     } catch (e) {
-      showMsg(msgBox, '读取配置失败：' + (e.message || e), 'err');
+      showMsg(msgBox, '读取配置失败：' + errMsg(e, '未知错误'), 'err');
     }
 
     form.addEventListener('submit', async function (e) {
@@ -114,7 +118,7 @@
         });
         showMsg(msgBox, '已保存设置（服务器：' + r.baseUrl + '）', 'ok');
       } catch (err) {
-        showMsg(msgBox, '保存失败：' + (err.message || err), 'err');
+        showMsg(msgBox, '保存失败：' + errMsg(err, '未知错误'), 'err');
       }
     });
 
@@ -123,7 +127,7 @@
         var r = await invoke('sw_export_diagnostics');
         showMsg(msgBox, '诊断日志已导出：' + (r.localLogPath || ''), 'ok');
       } catch (err) {
-        showMsg(msgBox, '导出失败：' + (err.message || err), 'err');
+        showMsg(msgBox, '导出失败：' + errMsg(err, '未知错误'), 'err');
       }
     };
 
@@ -131,7 +135,7 @@
       try {
         await invoke('sw_open_devtools');
       } catch (err) {
-        showMsg(msgBox, '打开调试工具失败：' + (err.message || err), 'err');
+        showMsg(msgBox, '打开调试工具失败：' + errMsg(err, '未知错误'), 'err');
       }
     };
 

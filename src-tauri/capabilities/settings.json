@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "Capabilities for the settings window",
+  "local": true,
+  "windows": ["settings"],
+  "permissions": [
+    "core:default",
+    "allow-sw-settings"
+  ]
+}

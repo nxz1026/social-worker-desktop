@@ -22,7 +22,10 @@
     if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
       return window.__TAURI__.core.invoke(cmd, args || {});
     }
-    return Promise.resolve();
+    if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+      return window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+    }
+    return Promise.reject(new Error('IPC 不可用'));
   }
 
   function showBubble(text, ms) {
@@ -159,10 +162,6 @@
     menu.classList.remove('open');
     if (act === 'open-main') {
       invoke('sw_pet_open_main', { hash: '#/dashboard' }).catch(function () {});
-    } else if (act === 'open-copilot') {
-      invoke('sw_pet_open_main', { hash: '#/copilot' }).catch(function () {});
-    } else if (act === 'open-people') {
-      invoke('sw_pet_open_main', { hash: '#/people' }).catch(function () {});
     } else if (act === 'toggle-care') {
       careEnabled = !careEnabled;
       try { localStorage.setItem(CARE_KEY, careEnabled ? '1' : '0'); } catch (e) {}
@@ -172,19 +171,6 @@
       invoke('sw_open_settings').catch(function () {
         showBubble('打开设置失败', 2200);
       });
-    } else if (act === 'check-update') {
-      showBubble('正在检查更新…', 4000);
-      invoke('sw_check_update')
-        .then(function (res) {
-          if (res && res.hasUpdate) {
-            showBubble('发现新版本 v' + String(res.version || ''), 3500);
-          } else {
-            showBubble('已是最新版本', 2600);
-          }
-        })
-        .catch(function () {
-          showBubble('检查更新失败', 2600);
-        });
     } else if (act === 'hide') {
       invoke('sw_pet_set_visible', { visible: false }).catch(function () {});
     } else if (act === 'quit') {
@@ -201,8 +187,8 @@
       window.__TAURI__.event.listen('sw-host:pet-state', function (ev) {
         var payload = (ev && ev.payload) || {};
         playState(String(payload.state || 'idle'), payload.message ? String(payload.message) : '');
-      });
-      window.__TAURI__.event.listen('sw-host:pet-blur', closeMenu);
+      }).catch(function () {});
+      window.__TAURI__.event.listen('sw-host:pet-blur', closeMenu).catch(function () {});
       return true;
     }
     return false;

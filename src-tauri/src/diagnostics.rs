@@ -41,9 +41,15 @@ impl LogBuffer {
 }
 
 fn sanitize(raw: &str) -> String {
-    // 防御性脱敏：绝不在诊断日志中留存 token / password
+    // 防御性脱敏：绝不在诊断日志中留存 token / password / secret / authorization
     let low = raw.to_ascii_lowercase();
-    if low.contains("x-token") || low.contains("password") || low.contains("bearer ") {
+    if low.contains("x-token")
+        || low.contains("password")
+        || low.contains("bearer ")
+        || low.contains("sk-sw-")
+        || low.contains("authorization")
+        || low.contains("secret")
+    {
         return "[已脱敏记录]".to_string();
     }
     raw.chars().take(300).collect()
@@ -58,7 +64,7 @@ pub fn export_diagnostics_file(
     let dir = app
         .path()
         .app_local_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
+        .unwrap_or_else(|_| std::env::temp_dir().join("social-worker"))
         .join("logs");
     fs::create_dir_all(&dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
     let name = format!("sw-diagnostics-{}.txt", Local::now().format("%Y%m%d-%H%M%S"));

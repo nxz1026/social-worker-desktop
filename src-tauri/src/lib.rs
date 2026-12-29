@@ -18,6 +18,7 @@ use diagnostics::{export_diagnostics_file, LogBuffer};
 use office::OfficeWatchRegistry;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, Webview, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -25,6 +26,8 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use telemetry::TelemetryState;
 use tray::{check_for_update, open_settings_window, setup_tray, show_main_and_hash};
+
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
 pub struct HttpClientState(pub reqwest::Client);
 
@@ -194,12 +197,12 @@ fn sw_set_server_config(
     let saved = cfg_state.save(next)?;
     tel.enqueue("info", "config", format!("已更新配置: base_url={}", saved.base_url), json!({}));
     if saved.base_url != old_base {
-        if let Some(win) = app.get_webview_window("main") {
-            let target = format!("{}/app/#/dashboard", saved.base_url);
-            let encoded = serde_json::to_string(&target).unwrap_or_else(|_| "\"https://shegong.me/app/#/dashboard\"".to_string());
-            let _ = win.eval(&format!("location.replace({encoded});"));
-        }
-        app.restart();
+        // 延迟触发重启，确保当前 IPC 响应能完整返回前端
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            app_c.restart();
+        });
     }
     Ok(saved)
 }
@@ -236,18 +239,24 @@ fn sw_notify(app: AppHandle, webview: Webview, cfg_state: State<'_, ConfigState>
 }
 
 #[tauri::command]
-fn sw_export_diagnostics(
+async fn sw_export_diagnostics(
     app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
-    registry: State<'_, OfficeWatchRegistry>,
-    logs: State<'_, Arc<LogBuffer>>,
     tel: State<'_, Arc<TelemetryState>>,
 ) -> Result<DiagnosticsResult, String> {
     let cfg = cfg_state.get();
     verify_caller_origin(&webview, &cfg.base_url)?;
     tel.trigger_flush();
-    let path = export_diagnostics_file(&app, &cfg.base_url, registry.count(), &logs)?;
+    let app_c = app.clone();
+    let base_url = cfg.base_url.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        let reg = app_c.state::<OfficeWatchRegistry>();
+        let logs = app_c.state::<Arc<LogBuffer>>();
+        export_diagnostics_file(&app_c, &base_url, reg.count(), &logs)
+    })
+    .await
+    .map_err(|e| format!("导出诊断日志任务失败: {e}"))??;
     let _ = app.opener().open_path(path.parent().unwrap_or(&path).to_string_lossy().to_string(), None::<&str>);
     Ok(DiagnosticsResult {
         ok: true,
@@ -261,9 +270,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let files = extract_send_files(&args);
-            let approved = app.state::<ApprovedPathsState>();
-            for f in &files {
-                approved.approve(f);
+            if !files.is_empty() {
+                let approved = app.state::<ApprovedPathsState>();
+                for f in &files {
+                    approved.approve(f);
+                }
+                let pending = app.state::<PendingFilesState>();
+                pending.0.lock().unwrap_or_else(|e| e.into_inner()).extend(files.clone());
             }
             show_main_and_hash(app, None);
             if !files.is_empty() {
@@ -281,7 +294,27 @@ pub fn run() {
             let logs = Arc::new(LogBuffer::new());
             let tel = Arc::new(TelemetryState::new(Arc::clone(&logs)));
             tel.enqueue("info", "startup", format!("启动桌面客户端 v{} ({})", env!("CARGO_PKG_VERSION"), init_cfg.client_id), json!({ "base_url": init_cfg.base_url }));
-            let shared_client = reqwest::Client::builder().timeout(Duration::from_secs(90)).build().unwrap_or_default();
+            // 仅允许同源重定向，防止携带 x-token 的请求被 30x 跳转到第三方域名导致令牌泄露
+            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("重定向次数过多");
+                }
+                let next_origin = origin_of(attempt.url().as_str());
+                let prev_origin = attempt
+                    .previous()
+                    .last()
+                    .and_then(|u| origin_of(u.as_str()));
+                if next_origin.is_some() && next_origin == prev_origin {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            });
+            let shared_client = reqwest::Client::builder()
+                .redirect(redirect_policy)
+                .timeout(Duration::from_secs(90))
+                .build()
+                .unwrap_or_default();
             app.manage(HttpClientState(shared_client));
             app.manage(cfg_state);
             app.manage(OfficeWatchRegistry::new());
@@ -302,6 +335,9 @@ pub fn run() {
                 .resizable(true)
                 .initialization_script(&script)
                 .on_navigation(move |url| {
+                    if url.as_str() == "about:blank" {
+                        return true;
+                    }
                     let cur_origin = origin_of(url.as_str()).unwrap_or_default();
                     let is_local = cur_origin == "tauri://localhost" || cur_origin == "http://tauri.localhost" || cur_origin == "https://tauri.localhost";
                     if is_local || (!allowed_origin.is_empty() && cur_origin == allowed_origin) {
@@ -309,13 +345,17 @@ pub fn run() {
                     }
                     if url.scheme() == "http" || url.scheme() == "https" {
                         let _ = app_for_nav.opener().open_url(url.as_str(), None::<&str>);
-                        return false;
                     }
-                    true
+                    false
                 })
                 .build()?;
 
-            let _ = setup_tray(app.handle());
+            let tray_ok = setup_tray(app.handle()).is_ok();
+            TRAY_READY.store(tray_ok, Ordering::SeqCst);
+            if !tray_ok {
+                app.state::<Arc<LogBuffer>>()
+                    .push("[warn/tray] 系统托盘初始化失败，关闭主窗口将直接退出");
+            }
             if init_cfg.show_pet {
                 let _ = pet::ensure_pet_window(app.handle());
             }
@@ -359,14 +399,16 @@ pub fn run() {
                 }
             } else if win.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = ev {
+                    if !TRAY_READY.load(Ordering::SeqCst) {
+                        return;
+                    }
                     api.prevent_close();
                     let _ = win.hide();
                     let app = win.app_handle();
                     let cfg_state = app.state::<ConfigState>();
-                    let mut cfg = cfg_state.get();
-                    if !cfg.tray_close_hint_shown {
-                        cfg.tray_close_hint_shown = true;
-                        let _ = cfg_state.save(cfg);
+                    let was_shown = cfg_state.get().tray_close_hint_shown;
+                    if !was_shown {
+                        let _ = cfg_state.update(|c| c.tray_close_hint_shown = true);
                         let _ = app.notification().builder().title("社工工作台仍在后台运行").body("已最小化到右下角托盘，继续为您保持 WPS 自动同步与飞书提醒。").show();
                     }
                 }

@@ -35,8 +35,31 @@ pub fn show_main_and_hash(app: &AppHandle, hash: Option<&str>) {
         let _ = win.unminimize();
         let _ = win.set_focus();
         if let Some(h) = hash {
-            let h_json = serde_json::to_string(h).unwrap_or_else(|_| "\"#/dashboard\"".to_string());
-            let _ = win.eval(&format!("try {{ location.hash = {h_json}; }} catch (e) {{}}"));
+            let safe_hash = if h.starts_with('#') {
+                h.to_string()
+            } else {
+                format!("#/{h}")
+            };
+            let is_local_shell = win
+                .url()
+                .ok()
+                .and_then(|u| crate::config::origin_of(u.as_str()))
+                .map(|o| {
+                    o == "tauri://localhost"
+                        || o == "http://tauri.localhost"
+                        || o == "https://tauri.localhost"
+                })
+                .unwrap_or(false);
+            if is_local_shell {
+                let base = app.state::<ConfigState>().get().base_url;
+                let target = format!("{}/app/{safe_hash}", base.trim_end_matches('/'));
+                let encoded = serde_json::to_string(&target)
+                    .unwrap_or_else(|_| "\"https://shegong.me/app/#/dashboard\"".to_string());
+                let _ = win.eval(&format!("try {{ location.replace({encoded}); }} catch (e) {{}}"));
+            } else {
+                let h_json = serde_json::to_string(&safe_hash).unwrap_or_else(|_| "\"#/dashboard\"".to_string());
+                let _ = win.eval(&format!("try {{ location.hash = {h_json}; }} catch (e) {{}}"));
+            }
         }
     }
 }
@@ -112,10 +135,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let app_c = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let cfg_state = app_c.state::<ConfigState>();
-                    let mut cfg = cfg_state.get();
-                    let next = !cfg.show_pet;
-                    cfg.show_pet = next;
-                    let _ = cfg_state.save(cfg);
+                    let next = cfg_state
+                        .update(|c| c.show_pet = !c.show_pet)
+                        .map(|c| c.show_pet)
+                        .unwrap_or(false);
                     if next {
                         let _ = ensure_pet_window(&app_c);
                     } else if let Some(win) = app_c.get_webview_window("pet") {

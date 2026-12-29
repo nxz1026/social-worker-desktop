@@ -1,8 +1,8 @@
 use crate::config::ConfigState;
 use crate::tray::show_main_and_hash;
-use crate::OkResult;
+use crate::{verify_caller_origin, OkResult};
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, Webview, WebviewUrl, WebviewWindowBuilder};
 
 pub fn emit_pet_state(app: &AppHandle, state: &str, message: &str) {
     let valid = matches!(state, "idle" | "thinking" | "celebrate" | "rescue" | "scold");
@@ -47,13 +47,26 @@ pub fn sw_pet_start_drag(window: tauri::Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn sw_pet_open_main(app: AppHandle, hash: Option<String>) -> Result<OkResult, String> {
+pub fn sw_pet_open_main(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    hash: Option<String>,
+) -> Result<OkResult, String> {
+    verify_caller_origin(&webview, &cfg_state.get().base_url)?;
     show_main_and_hash(&app, hash.as_deref().or(Some("#/dashboard")));
     Ok(OkResult { ok: true })
 }
 
 #[tauri::command]
-pub fn sw_pet_set_state(app: AppHandle, state: String, message: Option<String>) -> Result<OkResult, String> {
+pub fn sw_pet_set_state(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+    state: String,
+    message: Option<String>,
+) -> Result<OkResult, String> {
+    verify_caller_origin(&webview, &cfg_state.get().base_url)?;
     emit_pet_state(&app, &state, message.as_deref().unwrap_or(""));
     Ok(OkResult { ok: true })
 }
@@ -61,12 +74,12 @@ pub fn sw_pet_set_state(app: AppHandle, state: String, message: Option<String>) 
 #[tauri::command]
 pub async fn sw_pet_set_visible(
     app: AppHandle,
+    webview: Webview,
     cfg_state: State<'_, ConfigState>,
     visible: bool,
 ) -> Result<OkResult, String> {
-    let mut cfg = cfg_state.get();
-    cfg.show_pet = visible;
-    let _ = cfg_state.save(cfg);
+    verify_caller_origin(&webview, &cfg_state.get().base_url)?;
+    let _ = cfg_state.update(|c| c.show_pet = visible);
     if visible {
         let _ = ensure_pet_window(&app);
         if let Some(win) = app.get_webview_window("pet") {
@@ -79,6 +92,15 @@ pub async fn sw_pet_set_visible(
 }
 
 #[tauri::command]
-pub fn sw_pet_quit(app: AppHandle) {
+pub fn sw_pet_quit(
+    app: AppHandle,
+    webview: Webview,
+    cfg_state: State<'_, ConfigState>,
+) -> Result<(), String> {
+    verify_caller_origin(&webview, &cfg_state.get().base_url)?;
+    if webview.label() != "pet" {
+        return Err("仅桌宠窗口允许调用退出指令".to_string());
+    }
     app.exit(0);
+    Ok(())
 }

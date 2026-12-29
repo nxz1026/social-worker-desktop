@@ -1,6 +1,6 @@
 [[permission]]
 identifier = "allow-sw-host"
-description = "Allow social-worker-desktop host commands from local shell and configured remote server origin"
+description = "Allow social-worker-desktop host commands from the main window and configured remote server origin"
 commands.allow = [
   "sw_register_session",
   "sw_client_log",
@@ -30,4 +30,31 @@ commands.allow = [
   "sw_pet_set_state",
   "sw_pet_open_main",
   "sw_pet_quit"
+]
+
+[[permission]]
+identifier = "allow-sw-pet"
+description = "Minimal permissions for the pet window"
+commands.allow = [
+  "sw_pet_start_drag",
+  "sw_pet_set_visible",
+  "sw_pet_set_state",
+  "sw_pet_open_main",
+  "sw_pet_quit",
+  "sw_open_settings"
+]
+
+[[permission]]
+identifier = "allow-sw-settings"
+description = "Minimal permissions for the settings window"
+commands.allow = [
+  "sw_get_server_config",
+  "sw_probe_server",
+  "sw_set_server_config",
+  "sw_check_update",
+  "sw_open_devtools",
+  "sw_export_diagnostics",
+  "sw_pet_set_visible",
+  "sw_navigate_main",
+  "sw_reveal_in_explorer"
 ]

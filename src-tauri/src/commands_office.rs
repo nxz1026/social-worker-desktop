@@ -1,8 +1,9 @@
+use crate::commands_fs::{download_bytes_limited, MAX_DOWNLOAD_FILE_BYTES};
 use crate::config::{
     effective_allowlist, is_hard_blocked_path, is_path_in_allowlist, verify_url_origin, ConfigState,
 };
 use crate::diagnostics::LogBuffer;
-use crate::office::{sha256_hex, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
+use crate::office::{sanitize_subdir, sha256_hex, workspace_file_path, ActiveEdit, OfficeWatchRegistry, WatchEntry};
 use crate::telemetry::TelemetryState;
 use crate::{encode_path_segment, resolve_api_url, verify_caller_origin, HttpClientState, OkResult};
 use serde::Serialize;
@@ -11,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, State, Webview};
+use tauri::{AppHandle, Manager, State, Webview};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct PendingFilesState(pub Mutex<Vec<String>>);
@@ -31,7 +32,37 @@ impl OpenFileResult {
     }
 }
 
+/// 仅允许安全文档与图片扩展名被直接拉起，严禁启动可执行脚本或安装包。
+pub fn is_safe_open_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "docx"
+            | "doc"
+            | "xlsx"
+            | "xls"
+            | "pptx"
+            | "ppt"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "txt"
+            | "csv"
+    )
+}
+
 fn open_local_file_with_fallback(app: &AppHandle, local_path: &Path, tel: &TelemetryState) -> Result<(), String> {
+    if !is_safe_open_extension(local_path) {
+        return Err("出于安全考虑，不允许直接打开该类型的本地文件。".to_string());
+    }
     let path_str = local_path.to_string_lossy().to_string();
     match app.opener().open_path(&path_str, None::<&str>) {
         Ok(()) => return Ok(()),
@@ -39,19 +70,8 @@ fn open_local_file_with_fallback(app: &AppHandle, local_path: &Path, tel: &Telem
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
         if std::process::Command::new("explorer").arg(&path_str).spawn().is_ok() {
             tel.enqueue("info", "office", "已通过 Windows explorer 回退打开本地文件", json!({}));
-            return Ok(());
-        }
-        if std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path_str])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .is_ok()
-        {
-            tel.enqueue("info", "office", "已通过 Windows start 回退打开本地文件", json!({}));
             return Ok(());
         }
     }
@@ -112,9 +132,9 @@ pub async fn sw_open_deliverable(
     if !resp.status().is_success() {
         return Ok(OpenFileResult::err(format!("下载交付物失败（HTTP {}）", resp.status().as_u16())));
     }
-    let bytes = match resp.bytes().await {
+    let bytes = match download_bytes_limited(resp, MAX_DOWNLOAD_FILE_BYTES, "交付物").await {
         Ok(b) => b,
-        Err(e) => return Ok(OpenFileResult::err(format!("读取交付物内容失败: {e}"))),
+        Err(e) => return Ok(OpenFileResult::err(e)),
     };
     let custom_dir = local_project_dir.as_deref().unwrap_or("").trim();
     let local_path = if !custom_dir.is_empty() {
@@ -136,27 +156,36 @@ pub async fn sw_open_deliverable(
             workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename)
         } else {
             let dir = std::path::PathBuf::from(custom_dir);
-            let sub = activity_subdir.as_deref().unwrap_or("").trim();
-            let target_dir = if !sub.is_empty() {
-                dir.join(crate::office::sanitize_filename(sub))
-            } else {
-                dir
+            let target_dir = match activity_subdir.as_deref().and_then(sanitize_subdir) {
+                Some(sub) => dir.join(sub),
+                None => dir,
             };
-            let _ = fs::create_dir_all(&target_dir);
             target_dir.join(crate::office::sanitize_filename(&filename))
         }
     } else {
         workspace_file_path(&app, &project_id, &unit_id, &deliverable_key, &filename)
     };
-    if let Err(e) = fs::write(&local_path, &bytes) {
-        return Ok(OpenFileResult::err(format!("写入本地缓存失败: {e}")));
-    }
-    let sha = sha256_hex(&bytes);
+    let wid = sha256_hex(format!("dlv|{unit_id}|{deliverable_key}").as_bytes())[..16].to_string();
+    // 覆盖本地文件前先停止旧监听，避免本次下载写入触发伪造的自动回传
+    registry.remove(&wid);
+    let local_path_c = local_path.clone();
+    let sha = match tokio::task::spawn_blocking(move || -> Result<String, String> {
+        if let Some(parent) = local_path_c.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建本地缓存目录失败: {e}"))?;
+        }
+        fs::write(&local_path_c, &bytes).map_err(|e| format!("写入本地缓存失败: {e}"))?;
+        Ok(sha256_hex(&bytes))
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Ok(OpenFileResult::err(e)),
+        Err(e) => return Ok(OpenFileResult::err(format!("写入任务失败: {e}"))),
+    };
     if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
         return Ok(OpenFileResult { ok: false, watch_id: None, local_path: Some(local_path.to_string_lossy().to_string()), message: Some(msg) });
     }
     let base_sha = if !expected_sha256.trim().is_empty() { expected_sha256.trim().to_string() } else { sha.clone() };
-    let wid = sha256_hex(format!("dlv|{unit_id}|{deliverable_key}").as_bytes())[..16].to_string();
     let entry = WatchEntry {
         watch_id: wid.clone(),
         local_path: local_path.clone(),
@@ -207,9 +236,22 @@ pub async fn sw_open_print_pdf(
     if !resp.status().is_success() {
         return Ok(OpenFileResult::err(format!("转换 PDF 失败（HTTP {}）", resp.status().as_u16())));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("读取 PDF 失败: {e}"))?;
-    let local_path = workspace_file_path(&app, "print", "pdf", "cache", &filename);
-    fs::write(&local_path, &bytes).map_err(|e| format!("保存 PDF 失败: {e}"))?;
+    let bytes = match download_bytes_limited(resp, MAX_DOWNLOAD_FILE_BYTES, "PDF").await {
+        Ok(b) => b,
+        Err(e) => return Ok(OpenFileResult::err(e)),
+    };
+    let stem_safe = crate::office::sanitize_filename(&filename);
+    let unique_name = format!(
+        "{}-{}.pdf",
+        stem_safe.strip_suffix(".pdf").or_else(|| stem_safe.strip_suffix(".PDF")).unwrap_or(&stem_safe),
+        chrono::Utc::now().timestamp_millis()
+    );
+    let local_path = workspace_file_path(&app, "print", "pdf", "cache", &unique_name);
+    let local_path_c = local_path.clone();
+    tokio::task::spawn_blocking(move || fs::write(&local_path_c, &bytes))
+        .await
+        .map_err(|e| format!("保存 PDF 任务失败: {e}"))?
+        .map_err(|e| format!("保存 PDF 失败: {e}"))?;
     if let Err(msg) = open_local_file_with_fallback(&app, &local_path, &tel) {
         return Ok(OpenFileResult::err(msg));
     }
@@ -217,13 +259,16 @@ pub async fn sw_open_print_pdf(
 }
 
 #[tauri::command]
-pub fn sw_get_active_edits(
+pub async fn sw_get_active_edits(
+    app: AppHandle,
     webview: Webview,
     cfg_state: State<'_, ConfigState>,
-    registry: State<'_, OfficeWatchRegistry>,
 ) -> Result<Vec<ActiveEdit>, String> {
     verify_caller_origin(&webview, &cfg_state.get().base_url)?;
-    Ok(registry.active_edits())
+    let app_c = app.clone();
+    tokio::task::spawn_blocking(move || app_c.state::<OfficeWatchRegistry>().active_edits())
+        .await
+        .map_err(|e| format!("读取活跃编辑状态失败: {e}"))
 }
 
 #[tauri::command]

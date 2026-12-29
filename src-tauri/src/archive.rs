@@ -36,14 +36,10 @@ pub fn is_sha256_conflict(status: u16, val: &Value) -> bool {
     if status != 409 {
         return false;
     }
-    if let Some(code) = val
-        .get("detail")
+    val.get("detail")
         .and_then(|d| d.get("code"))
         .and_then(|c| c.as_str())
-    {
-        return code == "SHA256_CONFLICT";
-    }
-    true
+        == Some("SHA256_CONFLICT")
 }
 
 /// 安全解压服务端生成的活动归档 ZIP 到指定目录（防 Zip-Slip、防符号链接、防 Zip-Bomb）。
@@ -90,6 +86,7 @@ pub fn extract_zip_safely_with_limits(
         let written = io::copy(&mut limited, &mut outfile)
             .map_err(|e| format!("写入本地文件失败: {e}"))?;
         if written > remaining {
+            drop(outfile);
             let _ = fs::remove_file(&out_path);
             return Err(format!("压缩包解压总大小超过上限（{max_total_bytes} 字节），已中止解压"));
         }
@@ -146,7 +143,7 @@ mod tests {
 
         let v_empty = json!({});
         assert_eq!(extract_error_message(500, &v_empty), "HTTP 500");
-        assert!(is_sha256_conflict(409, &v_empty));
+        assert!(!is_sha256_conflict(409, &v_empty));
     }
 
     #[test]

@@ -44,7 +44,6 @@ pub struct TelemetryState {
     pending: Mutex<Vec<RemoteLogEntry>>,
     flush_notify: Arc<Notify>,
     local_logs: Arc<LogBuffer>,
-    last_event_route: Mutex<Option<String>>,
 }
 
 impl TelemetryState {
@@ -54,18 +53,7 @@ impl TelemetryState {
             pending: Mutex::new(Vec::new()),
             flush_notify: Arc::new(Notify::new()),
             local_logs,
-            last_event_route: Mutex::new(None),
         }
-    }
-
-    pub fn set_last_event_route(&self, route: String) {
-        if !route.trim().is_empty() {
-            *self.last_event_route.lock().unwrap_or_else(|e| e.into_inner()) = Some(route.trim().to_string());
-        }
-    }
-
-    pub fn last_event_route(&self) -> Option<String> {
-        self.last_event_route.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 仅保存在内存中供后台上报/事件轮询使用，严禁写入磁盘或日志。
@@ -137,27 +125,52 @@ impl TelemetryState {
 
 fn sanitize_str(raw: &str) -> String {
     let low = raw.to_ascii_lowercase();
-    if low.contains("x-token") || low.contains("password") || low.contains("bearer ") || low.contains("sk-sw-") {
+    if low.contains("x-token")
+        || low.contains("password")
+        || low.contains("bearer ")
+        || low.contains("sk-sw-")
+        || low.contains("authorization")
+        || low.contains("secret")
+    {
         return "[已脱敏]".to_string();
     }
     raw.chars().take(600).collect()
 }
 
 fn sanitize_detail(val: Value) -> Value {
+    sanitize_detail_depth(val, 0)
+}
+
+fn sanitize_detail_depth(val: Value, depth: usize) -> Value {
+    if depth >= 4 {
+        return json!("[TRUNCATED]");
+    }
     match val {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map.into_iter().take(20) {
                 let kl = k.to_ascii_lowercase();
-                if kl.contains("token") || kl.contains("password") || kl.contains("secret") || kl.contains("auth") {
+                if kl.contains("token")
+                    || kl.contains("password")
+                    || kl.contains("secret")
+                    || kl.contains("auth")
+                    || kl.contains("cookie")
+                {
                     out.insert(k, json!("[REDACTED]"));
                 } else {
-                    out.insert(k, v);
+                    out.insert(k, sanitize_detail_depth(v, depth + 1));
                 }
             }
             Value::Object(out)
         }
-        _ => json!({}),
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .take(20)
+                .map(|v| sanitize_detail_depth(v, depth + 1))
+                .collect(),
+        ),
+        Value::String(s) => Value::String(sanitize_str(&s)),
+        other => other,
     }
 }
 
@@ -195,15 +208,28 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
                 "os_info": os_info_str(),
                 "entries": batch,
             });
-            let ok = client
+            let should_requeue = match client
                 .post(&url)
                 .header("x-token", &tok)
                 .json(&payload)
                 .send()
                 .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            if !ok {
+            {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st.is_success() {
+                        false
+                    } else if st.as_u16() == 408 || st.as_u16() == 429 || st.is_server_error() {
+                        true
+                    } else {
+                        // 其余 4xx 为客户端格式/认证错误，丢弃该批避免死循环重试
+                        tel.local_logs.push(format!("[warn/telemetry] 上报日志被拒绝 HTTP {}，已丢弃批次", st.as_u16()));
+                        false
+                    }
+                }
+                Err(_) => true,
+            };
+            if should_requeue {
                 tel.requeue_front(batch);
             }
         }
@@ -212,6 +238,7 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
     let app_for_ev = app;
     tauri::async_runtime::spawn(async move {
         let client = app_for_ev.state::<HttpClientState>().0.clone();
+        let mut last_poll_warn: Option<std::time::Instant> = None;
 
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -225,13 +252,10 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
                 "{}/sw-api/api/client/events/poll?limit=10",
                 cfg.base_url.trim_end_matches('/'),
             );
-            if let Ok(ev_resp) = client.get(&ev_url).header("x-token", &tok).send().await {
-                if ev_resp.status().is_success() {
+            match client.get(&ev_url).header("x-token", &tok).send().await {
+                Ok(ev_resp) if ev_resp.status().is_success() => {
                     if let Ok(parsed) = ev_resp.json::<EventsPollResp>().await {
                         for ev in parsed.events {
-                            if !ev.route.is_empty() {
-                                tel.set_last_event_route(ev.route.clone());
-                            }
                             let _ = app_for_ev
                                 .notification()
                                 .builder()
@@ -246,6 +270,24 @@ pub fn spawn_telemetry_loops(app: AppHandle) {
                             };
                             crate::emit_pet_state(&app_for_ev, "celebrate", &pet_msg);
                         }
+                    }
+                }
+                Ok(ev_resp) => {
+                    let should_log = last_poll_warn
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if should_log {
+                        last_poll_warn = Some(std::time::Instant::now());
+                        tel.local_logs.push(format!("[warn/events] 轮询返回异常 HTTP {}", ev_resp.status().as_u16()));
+                    }
+                }
+                Err(err) => {
+                    let should_log = last_poll_warn
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if should_log {
+                        last_poll_warn = Some(std::time::Instant::now());
+                        tel.local_logs.push(format!("[warn/events] 轮询请求失败: {err}"));
                     }
                 }
             }

@@ -91,13 +91,41 @@ pub struct OfficeWatchRegistry {
     upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// 仅检测当前目标文件自身对应的 Office/LibreOffice 锁文件，避免共享目录下其他文档误报锁定。
 pub fn is_file_locked(path: &Path) -> bool {
     let Some(parent) = path.parent() else { return false };
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { return false };
+    let fname_low = fname.to_ascii_lowercase();
+    let tail_low = if fname.chars().count() > 2 {
+        fname.chars().skip(2).collect::<String>().to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let word_exact = format!("~${fname_low}");
+    let word_short = if !tail_low.is_empty() {
+        format!("~${tail_low}")
+    } else {
+        String::new()
+    };
+    let lo_lock = format!(".~lock.{fname_low}#");
     let Ok(rd) = fs::read_dir(parent) else { return false };
     for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("~$") || name.starts_with(".~lock.") {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == word_exact || (!word_short.is_empty() && name == word_short) || name == lo_lock {
             return true;
+        }
+    }
+    false
+}
+
+fn event_hits_target(ev_path: &Path, target_file: &Path) -> bool {
+    if ev_path == target_file {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(a), Some(b)) = (ev_path.file_name(), target_file.file_name()) {
+            return a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
         }
     }
     false
@@ -107,7 +135,7 @@ pub fn cleanup_stale_workspace(app: &AppHandle) {
     let ws = app
         .path()
         .app_local_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
+        .unwrap_or_else(|_| std::env::temp_dir().join("social-worker"))
         .join("workspace");
     let Ok(rd) = fs::read_dir(&ws) else { return };
     let now = SystemTime::now();
@@ -165,28 +193,37 @@ impl OfficeWatchRegistry {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    pub fn get(&self, watch_id: &str) -> Option<WatchEntry> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(watch_id).cloned()
-    }
-
-    pub fn update_hash(&self, watch_id: &str, sha256: String) {
-        if let Some(entry) = self.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(watch_id) {
-            entry.last_sha256 = sha256.clone();
-            entry.base_sha256 = sha256;
-        }
+    pub fn remove(&self, watch_id: &str) {
+        self.watchers.lock().unwrap_or_else(|e| e.into_inner()).remove(watch_id);
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(watch_id);
+        self.upload_locks.lock().unwrap_or_else(|e| e.into_inner()).remove(watch_id);
     }
 
     pub fn active_edits(&self) -> Vec<ActiveEdit> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+        let snapshot: Vec<(ActiveEdit, PathBuf)> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|e| ActiveEdit {
-                watch_id: e.watch_id.clone(),
-                project: e.project.clone(),
-                activity: e.activity.clone(),
-                rel_path: e.rel_path.clone(),
-                filename: e.filename.clone(),
-                locked: is_file_locked(&e.local_path),
+            .map(|e| {
+                (
+                    ActiveEdit {
+                        watch_id: e.watch_id.clone(),
+                        project: e.project.clone(),
+                        activity: e.activity.clone(),
+                        rel_path: e.rel_path.clone(),
+                        filename: e.filename.clone(),
+                        locked: false,
+                    },
+                    e.local_path.clone(),
+                )
+            })
+            .collect();
+        snapshot
+            .into_iter()
+            .map(|(mut item, path)| {
+                item.locked = is_file_locked(&path);
+                item
             })
             .collect()
     }
@@ -205,42 +242,27 @@ impl OfficeWatchRegistry {
             .to_path_buf();
         let target_file = entry.local_path.clone();
 
-        // 先清理旧同 id watcher，并在超限时淘汰最老未锁定项
-        {
-            let mut ws = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
-            ws.remove(&watch_id);
-            let mut es = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            while ws.len() >= MAX_WATCHERS {
-                let oldest = es
-                    .values()
-                    .filter(|e| !is_file_locked(&e.local_path) && e.watch_id != watch_id)
-                    .min_by_key(|e| e.registered_at)
-                    .map(|e| e.watch_id.clone());
-                let Some(evict_id) = oldest else { break };
-                es.remove(&evict_id);
-                ws.remove(&evict_id);
-            }
-            es.insert(watch_id.clone(), entry.clone());
-        }
-
+        // 在锁外构建并启动 watcher，避免 watch() 失败留下孤儿 entry
         let entries_ref = Arc::clone(&self.entries);
         let wid = watch_id.clone();
         let upload_lock = self.upload_lock_for(&watch_id);
-        let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
+        let last_emit: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let last_emit_ref = Arc::clone(&last_emit);
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(ev) = res else { return };
-            let hits_target = ev.paths.iter().any(|p| p == &target_file);
+            let hits_target = ev.paths.iter().any(|p| event_hits_target(p, &target_file));
             if !hits_target {
                 return;
             }
             {
                 let mut ts = last_emit_ref.lock().unwrap_or_else(|e| e.into_inner());
-                if ts.elapsed() < Duration::from_millis(1200) {
-                    return;
+                if let Some(prev) = *ts {
+                    if prev.elapsed() < Duration::from_millis(1200) {
+                        return;
+                    }
                 }
-                *ts = Instant::now();
+                *ts = Some(Instant::now());
             }
 
             let app_c = app.clone();
@@ -274,8 +296,8 @@ impl OfficeWatchRegistry {
                 let tel = app_c.state::<Arc<TelemetryState>>().inner().clone();
                 let tok = tel.token();
 
-                // 持有有效会话 token 时自动同步回工作台 v7 wps-sync（带 expected_sha256 防冲突）
-                if !tok.is_empty() {
+                // 仅当开启静默自动同步且持有有效会话 token 时自动回传
+                if cfg.auto_sync_silent && !tok.is_empty() {
                     let http = app_c.state::<HttpClientState>().0.clone();
                     let res = upload_entry_bytes(&http, &cfg.base_url, &cur, &bytes, &tok).await;
                     match res {
@@ -373,7 +395,47 @@ impl OfficeWatchRegistry {
             .watch(&watch_dir, RecursiveMode::NonRecursive)
             .map_err(|e| format!("监听目录失败: {e}"))?;
 
-        self.watchers.lock().unwrap_or_else(|e| e.into_inner()).insert(watch_id, watcher);
+        // 锁外筛选可淘汰候选，避免持锁进行磁盘 read_dir
+        let candidates: Vec<(String, Instant, PathBuf)> = {
+            let es = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if es.len() >= MAX_WATCHERS {
+                es.values()
+                    .filter(|e| e.watch_id != watch_id)
+                    .map(|e| (e.watch_id.clone(), e.registered_at, e.local_path.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let mut unlocked_oldest: Vec<(String, Instant)> = candidates
+            .into_iter()
+            .filter(|(_, _, p)| !is_file_locked(p))
+            .map(|(id, ts, _)| (id, ts))
+            .collect();
+        unlocked_oldest.sort_by_key(|(_, ts)| *ts);
+
+        let mut evicted_ids = Vec::new();
+        {
+            let mut ws = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+            ws.remove(&watch_id);
+            let mut es = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (evict_id, _) in unlocked_oldest {
+                if ws.len() < MAX_WATCHERS {
+                    break;
+                }
+                es.remove(&evict_id);
+                ws.remove(&evict_id);
+                evicted_ids.push(evict_id);
+            }
+            es.insert(watch_id.clone(), entry);
+            ws.insert(watch_id, watcher);
+        }
+        if !evicted_ids.is_empty() {
+            let mut locks = self.upload_locks.lock().unwrap_or_else(|e| e.into_inner());
+            for id in evicted_ids {
+                locks.remove(&id);
+            }
+        }
         Ok(())
     }
 }
@@ -446,22 +508,77 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_filename(name: &str) -> String {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("document.docx");
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return "document.docx".to_string();
+    }
     let cleaned: String = base
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '&' | '%' | '^' | '!' | '(' | ')' => '_',
             _ => c,
         })
         .collect();
-    if cleaned.trim().is_empty() {
-        "document.docx".to_string()
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "document.docx".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    if is_windows_reserved_name(stem) {
+        format!("_{trimmed}")
     } else {
-        cleaned
+        trimmed.to_string()
+    }
+}
+
+pub fn sanitize_subdir(sub: &str) -> Option<String> {
+    let t = sub.trim();
+    if t.is_empty() || t == "." || t == ".." || t.contains("..") {
+        return None;
+    }
+    let base = t.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    let safe = sanitize_filename(base);
+    if safe == "document.docx" && base != "document.docx" {
+        None
+    } else {
+        Some(safe)
     }
 }
 
@@ -471,7 +588,7 @@ pub fn workspace_file_path(app: &AppHandle, project: &str, activity: &str, rel_p
     let dir = app
         .path()
         .app_local_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
+        .unwrap_or_else(|_| std::env::temp_dir().join("social-worker"))
         .join("workspace")
         .join(short_hash);
     let _ = fs::create_dir_all(&dir);

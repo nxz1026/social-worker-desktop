@@ -41,18 +41,32 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
   }}
 
   var lastSyncedToken = null;
+  var syncingToken = false;
   function syncTokenToHost() {{
     var tok = readToken();
-    if (tok !== lastSyncedToken) {{
+    if (syncingToken || tok === lastSyncedToken) return;
+    syncingToken = true;
+    invoke('sw_register_session', {{ token: tok }}).then(function () {{
       lastSyncedToken = tok;
-      invoke('sw_register_session', {{ token: tok }}).catch(function () {{}});
-    }}
+      syncingToken = false;
+    }}, function () {{
+      syncingToken = false;
+    }});
   }}
   syncTokenToHost();
   setInterval(syncTokenToHost, 10000);
 
   // 自动捕获 WebView JS 异常上报至服务端，方便远程排障
+  var errReportTimes = [];
+  var errDedup = {{}};
   function reportJsError(category, msg, detail) {{
+    var now = Date.now();
+    var key = category + '|' + String(msg || '');
+    if (errDedup[key] && now - errDedup[key] < 60000) return;
+    errReportTimes = errReportTimes.filter(function (t) {{ return now - t < 30000; }});
+    if (errReportTimes.length >= 5) return;
+    errDedup[key] = now;
+    errReportTimes.push(now);
     invoke('sw_client_log', {{
       level: 'error',
       category: category,
@@ -218,7 +232,7 @@ pub fn build_init_script(base_url: &str, version: &str) -> String {
       evNames.forEach(function (name) {{
         window.__TAURI__.event.listen(name, function (ev) {{
           window.dispatchEvent(new CustomEvent(name, {{ detail: ev.payload || {{}} }}));
-        }});
+        }}).catch(function () {{}});
       }});
       return true;
     }}
