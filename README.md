@@ -26,7 +26,7 @@
 
 ## 截图
 
-![桌面端启动画面](docs/assets/splash-duo-preview.png)
+![桌面端工作台界面](docs/assets/desktop-workbench.png)
 
 ## 下载与安装
 
