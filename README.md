@@ -1,6 +1,6 @@
 # social-worker-desktop · 社工工作台 Windows 桌面端（v0.7.0）
 
-> WPS 精修回传、本地文件一键投喂、受控目录协作，给 frontline 社工的 Windows 桥梁。
+> WPS 精修回传、本地文件一键投喂、受控目录协作，给一线社工的 Windows 桥梁。
 > 面向一线社工、项目督导和机构管理员的社工工作台桌面客户端。
 
 ## 这是什么
@@ -36,12 +36,6 @@
 ## English
 
 social-worker-desktop is the Windows client (Tauri 2 + Rust + WebView2) of social-worker: a lightweight shell that loads the web workbench and adds WPS round-trip editing, right-click folder upload to inbox, controlled local-directory collaboration, and signed auto-updates. ~4.5 MB NSIS installer, no admin rights required.
-
-## 文档
-
-- [需求与架构设计](docs/需求与架构设计.md) — 架构、`window.SW_HOST` 契约与本地磁盘白名单安全护栏
-- [实施记录](docs/实施记录.md) — `v0.1.0` 至 `v0.7.0` 发版与更新源记录
-- [产品备忘与灵感](docs/产品备忘与灵感.md) — Filee 风格拖拽环形菜单灵感与图标打磨备忘
 
 ## 技术栈
 
